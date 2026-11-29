@@ -55,18 +55,8 @@ create index consultas_contato_id_idx on clinica.consultas (contato_id);
 create index pacientes_contato_id_idx on clinica.pacientes (contato_id);
 
 -- RLS ligado e nenhuma policy: o app conecta como dono (ignora RLS), a API do Supabase não lê nada.
+-- O revoke de anon/authenticated é feito pelo runner (app/db/migrations.py).
 alter table clinica.contatos enable row level security;
 alter table clinica.pacientes enable row level security;
 alter table clinica.consultas enable row level security;
 alter table clinica.consulta_eventos enable row level security;
-
-do $$
-declare r text;
-begin
-    foreach r in array array['anon', 'authenticated'] loop
-        if exists (select 1 from pg_roles where rolname = r) then
-            execute format('revoke all on all tables in schema clinica, langgraph from %I', r);
-            execute format('revoke usage on schema clinica, langgraph from %I', r);
-        end if;
-    end loop;
-end $$;

@@ -27,11 +27,13 @@ async def apply_migrations(pool: AsyncConnectionPool, directory: Path = MIGRATIO
     """Aplica as migrações pendentes e devolve as versões aplicadas nesta chamada."""
     async with pool.connection() as conn:
         await conn.execute("create schema if not exists clinica")
+        await conn.execute("create schema if not exists langgraph")
         await conn.execute(
             "create table if not exists clinica.schema_migrations ("
             "versao text primary key, aplicado_em timestamptz not null default now())"
         )
         await conn.execute("alter table clinica.schema_migrations enable row level security")
+        await conn.execute(REVOKE_SQL, prepare=False)
 
     aplicadas: list[str] = []
     for arquivo in sorted(directory.glob("*.sql")):
@@ -45,6 +47,10 @@ async def apply_migrations(pool: AsyncConnectionPool, directory: Path = MIGRATIO
             await conn.execute(arquivo.read_text(encoding="utf-8"), prepare=False)
             await conn.execute("insert into clinica.schema_migrations (versao) values (%s)", (versao,))
             aplicadas.append(versao)
+
+    # Cobre tabelas criadas por migrações novas.
+    async with pool.connection() as conn:
+        await conn.execute(REVOKE_SQL, prepare=False)
     return aplicadas
 
 

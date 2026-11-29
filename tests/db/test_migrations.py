@@ -1,4 +1,4 @@
-from app.db.migrations import apply_migrations
+from app.db.migrations import apply_migrations, secure_langgraph_tables
 from app.db.pool import build_checkpointer
 
 TABELAS_CLINICA = ["contatos", "pacientes", "consultas", "consulta_eventos", "schema_migrations"]
@@ -45,3 +45,31 @@ async def test_checkpointer_tables_live_in_langgraph_schema_with_rls(db_pool):
         ).fetchall()
     assert rls and all(r["relrowsecurity"] for r in rls)
     await build_checkpointer(db_pool)  # idempotente
+
+
+async def test_runner_revokes_anon_privileges(db_pool):
+    async with db_pool.connection() as conn:
+        await conn.execute(
+            "do $$ begin if not exists (select 1 from pg_roles where rolname = 'anon') "
+            "then create role anon; end if; end $$",
+            prepare=False,
+        )
+    try:
+        async with db_pool.connection() as conn:
+            await conn.execute("grant usage on schema clinica to anon")
+            await conn.execute("grant select on clinica.contatos, clinica.schema_migrations to anon")
+        await apply_migrations(db_pool)
+        await secure_langgraph_tables(db_pool)
+        async with db_pool.connection() as conn:
+            row = await (
+                await conn.execute(
+                    "select has_table_privilege('anon', 'clinica.contatos', 'select') as contatos, "
+                    "has_table_privilege('anon', 'clinica.schema_migrations', 'select') as migracoes, "
+                    "has_schema_privilege('anon', 'clinica', 'usage') as schema_clinica"
+                )
+            ).fetchone()
+        assert row == {"contatos": False, "migracoes": False, "schema_clinica": False}
+    finally:
+        async with db_pool.connection() as conn:
+            await conn.execute("drop owned by anon")
+            await conn.execute("drop role if exists anon")
