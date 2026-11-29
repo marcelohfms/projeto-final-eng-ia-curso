@@ -215,9 +215,9 @@ def token_endpoint(payload: dict, status: int = 200, seen: list | None = None):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def make_inbox(model, debounce=0.05):
+def make_inbox(model, debounce=0.05, **inbox_kwargs):
     wa = FakeWhatsApp()
-    return Inbox(graph_for(model, wa), wa, debounce_seconds=debounce), wa
+    return Inbox(graph_for(model, wa), wa, debounce_seconds=debounce, **inbox_kwargs), wa
 
 
 def msg(i: int, text: str, chat: str = "c@s.whatsapp.net") -> IncomingMessage:

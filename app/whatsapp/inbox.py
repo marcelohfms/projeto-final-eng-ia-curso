@@ -9,6 +9,7 @@ Mensagens que chegam enquanto o Claude ainda está respondendo entram no ciclo s
 import asyncio
 import logging
 from collections import OrderedDict, defaultdict
+from collections.abc import Awaitable, Callable
 
 from langchain_core.messages import HumanMessage
 
@@ -20,8 +21,18 @@ ERROR_FALLBACK = "Desculpe, tive um problema para responder agora. Pode tentar d
 
 
 class Inbox:
-    def __init__(self, graph, whatsapp, *, debounce_seconds: float = 1.0, dedup_size: int = 5000) -> None:
+    def __init__(
+        self,
+        graph,
+        whatsapp,
+        *,
+        debounce_seconds: float = 1.0,
+        dedup_size: int = 5000,
+        prune: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
         self._graph = graph
+        # Chamado ao fim de cada turno, ainda sob o lock da conversa (ex.: manter só o checkpoint mais recente).
+        self._prune = prune
         self._whatsapp = whatsapp
         self._debounce_seconds = debounce_seconds
         self._seen: OrderedDict[str, None] = OrderedDict()
@@ -72,6 +83,12 @@ class Inbox:
     async def _process(self, chat_id: str, text: str, contact_name: str) -> None:
         await self._set_presence(chat_id, "composing")
         try:
+            await self._run_turn(chat_id, text, contact_name)
+        finally:
+            await self._prune_checkpoints(chat_id)
+
+    async def _run_turn(self, chat_id: str, text: str, contact_name: str) -> None:
+        try:
             result = await self._graph.ainvoke(
                 {
                     "chat_id": chat_id,
@@ -90,6 +107,14 @@ class Inbox:
         if not result.get("reply"):
             # Nada foi enviado, então o "digitando…" não seria cancelado sozinho.
             await self._set_presence(chat_id, "paused")
+
+    async def _prune_checkpoints(self, chat_id: str) -> None:
+        if self._prune is None:
+            return
+        try:
+            await self._prune(chat_id)
+        except Exception:
+            logger.warning("Não foi possível limpar os checkpoints de %s", chat_id, exc_info=True)
 
     async def _set_presence(self, chat_id: str, presence: str) -> None:
         try:

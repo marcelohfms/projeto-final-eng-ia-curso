@@ -1,5 +1,9 @@
+from langchain_core.messages import HumanMessage
+
+from app.agent.graph import build_graph
 from app.db.migrations import apply_migrations, secure_langgraph_tables
 from app.db.pool import build_checkpointer
+from tests.fakes import TEST_PROMPT, FakeModel, FakeWhatsApp, simplify
 
 TABELAS_CLINICA = ["contatos", "pacientes", "consultas", "consulta_eventos", "schema_migrations"]
 
@@ -73,3 +77,21 @@ async def test_runner_revokes_anon_privileges(db_pool):
         async with db_pool.connection() as conn:
             await conn.execute("drop owned by anon")
             await conn.execute("drop role if exists anon")
+
+
+async def test_aprune_keeps_single_checkpoint(db_pool):
+    saver = await build_checkpointer(db_pool)
+    graph = build_graph(
+        FakeModel(["r1", "r2", "r3"]), FakeWhatsApp(), prompt=TEST_PROMPT, history_limit=100, checkpointer=saver
+    )
+    config = {"configurable": {"thread_id": "a"}}
+    for texto in ["um", "dois", "três"]:
+        await graph.ainvoke({"chat_id": "a", "messages": [HumanMessage(content=texto)], "reply": ""}, config)
+        await saver.aprune(["a"], strategy="keep_latest")
+
+    async with db_pool.connection() as conn:
+        row = await (await conn.execute("select count(*) as n from langgraph.checkpoints where thread_id = 'a'")).fetchone()
+    assert row["n"] == 1
+
+    state = await graph.aget_state(config)
+    assert simplify(state.values["messages"])[-2:] == [("human", "três"), ("ai", "r3")]

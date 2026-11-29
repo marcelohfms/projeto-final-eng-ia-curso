@@ -27,6 +27,38 @@ async def test_bot_sends_fallback_on_llm_error():
     assert wa.sent == [("c@s.whatsapp.net", ERROR_FALLBACK)]
 
 
+async def test_prune_runs_after_each_turn():
+    pruned = []
+
+    async def prune(chat_id):
+        pruned.append(chat_id)
+
+    bot, wa = make_inbox(FakeModel(["r1"]), debounce=0, prune=prune)
+    await bot.handle(msg(1, "oi"))
+    assert pruned == ["c@s.whatsapp.net"]
+
+
+async def test_prune_failure_is_ignored():
+    async def prune(chat_id):
+        raise RuntimeError("banco fora")
+
+    bot, wa = make_inbox(FakeModel(["r1"]), debounce=0, prune=prune)
+    await bot.handle(msg(1, "oi"))
+    assert wa.sent == [("c@s.whatsapp.net", "r1")]
+
+
+async def test_prune_runs_even_when_graph_fails():
+    pruned = []
+
+    async def prune(chat_id):
+        pruned.append(chat_id)
+
+    bot, wa = make_inbox(FakeModel(error=RuntimeError("boom")), debounce=0, prune=prune)
+    await bot.handle(msg(1, "oi"))
+    assert wa.sent == [("c@s.whatsapp.net", ERROR_FALLBACK)]
+    assert pruned == ["c@s.whatsapp.net"]
+
+
 async def test_debounce_groups_burst_into_one_reply():
     model = FakeModel(["resposta única"])
     bot, wa = make_inbox(model)
