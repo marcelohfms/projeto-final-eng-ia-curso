@@ -225,7 +225,7 @@ A **Clínica Aurora** é fictícia. Nomes, endereço, valores, convênios e regr
 
 ## Limitações atuais
 
-- O histórico fica em memória (`InMemorySaver`) e se perde quando o servidor reinicia.
+- Sem `DATABASE_URL`, o histórico fica em memória (`InMemorySaver`) e se perde quando o servidor reinicia.
 - A deduplicação e os locks também ficam em memória, o que pressupõe um único processo.
 - Uma única agenda para todas as especialidades.
 - O bot só entende texto. Áudio, imagem e documentos sem legenda são ignorados.

@@ -88,3 +88,9 @@ async def test_clinic_prompt_without_known_patients_has_no_block():
         text = (await prompt.render(variables))[0].text
         assert "dados_paciente" not in text
         assert "já atendidos por este número" not in text
+
+
+async def test_clinic_prompt_known_patients_confirm_instead_of_asking():
+    prompt = PromptFile.load(DEFAULT_PROMPT_FILE)
+    text = (await prompt.render({"today": "x", "scheduling_enabled": True, "known_patients": ["Ana"]}))[0].text
+    assert "antes do item 1" in text and "confirme em vez de perguntar" in text

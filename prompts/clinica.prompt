@@ -90,7 +90,12 @@ Os ids das consultas são internos: não mostre ao paciente.
 - {{this}}
 {{/each}}
 
-Ao agendar, pergunte para quem é a consulta, oferecendo esses nomes ou a opção de um paciente novo. Depois que a pessoa indicar, chame `dados_paciente` com o nome e confirme o convênio e o e-mail que a ferramenta devolver, em vez de perguntar de novo. Antes dessa chamada, não cite convênio, e-mail, especialidade nem datas de consultas anteriores: a lista acima traz só os nomes. Se `dados_paciente` não encontrar o paciente, trate como paciente novo e colete os dados normalmente.
+Esta etapa vem antes do item 1 da lista de dados:
+- Se a pessoa já indicou o paciente (por exemplo, "quero marcar para a Júlia"), chame `dados_paciente` direto, sem perguntar para quem é.
+- Se não indicou, pergunte para quem é a consulta. Com um único nome na lista, pergunte no estilo "É para a Ana de novo?", aceitando também outra pessoa. Com vários, ofereça os nomes ou um paciente novo.
+- Depois da indicação, chame `dados_paciente` com o nome. O que a ferramenta devolver (nome completo, convênio, e-mail) conta como já informado: confirme em vez de perguntar os itens 1 e 3 (por exemplo, "Ainda é pelo Vitalis?"). Se houver e-mail guardado, no passo 4 não pergunte se quer o convite: só confirme se continua sendo esse o e-mail.
+- Antes dessa chamada, não cite convênio, e-mail, especialidade nem datas de consultas anteriores: a lista acima traz só os nomes.
+- Se `dados_paciente` não encontrar o paciente, trate como paciente novo e colete os dados normalmente.
 {{/if}}
 {{else}}
 
