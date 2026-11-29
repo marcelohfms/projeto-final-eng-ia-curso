@@ -3,7 +3,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
-from app.agent.graph import build_graph, window_start
+from app.agent.graph import INTERRUPTED_TURN_NOTE, build_graph, window_start
 from app.agent.llm import REFUSAL_FALLBACK
 from app.agent.prompts import PromptFile
 from app.agent.tools.scheduling import CHAT_ID_PROPERTY
@@ -263,8 +263,16 @@ def _block_types(message) -> list[str]:
     return [] if isinstance(message.content, str) else [b.get("type") for b in message.content]
 
 
+def _no_tool_traces(messages) -> bool:
+    return not any(
+        isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) or "tool_use" in _block_types(m)
+        or "thinking" in _block_types(m)
+        for m in messages
+    )
+
+
 @pytest.mark.parametrize("with_tool_result", [False, True])
-async def test_turn_that_died_in_tool_loop_is_discarded_on_next_turn(with_tool_result, caplog):
+async def test_turn_that_died_in_tool_loop_becomes_a_note_on_next_turn(with_tool_result, caplog):
     model, wa = FakeModel(["Oi de novo!"]), FakeWhatsApp()
     graph = graph_for(model, wa)
     cfg = {"configurable": {"thread_id": "a"}}
@@ -277,12 +285,51 @@ async def test_turn_that_died_in_tool_loop_is_discarded_on_next_turn(with_tool_r
         await run(graph, "a", "alô?")
 
     sent = model.calls[0][1:]
-    assert [type(m).__name__ for m in sent] == ["HumanMessage", "HumanMessage"]
-    assert [m.content for m in sent] == ["oi", "alô?"]
+    assert [type(m).__name__ for m in sent] == ["HumanMessage", "AIMessage", "HumanMessage"]
+    assert sent[1].text.startswith(INTERRUPTED_TURN_NOTE)
+    expected = "buscar_horarios → «horários»" if with_tool_result else "buscar_horarios → interrompida, sem resultado"
+    assert expected in sent[1].text
+    assert _no_tool_traces(sent)
     assert wa.sent == [("a", "Oi de novo!")]
-    assert "Turno anterior incompleto descartado em a" in caplog.text
+    assert "Turno anterior incompleto convertido em registro em a" in caplog.text
     stored = (await graph.aget_state(cfg)).values["messages"]
-    assert not any(isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) for m in stored)
+    assert _no_tool_traces(stored)
+
+
+async def test_two_dead_turns_in_a_row_are_both_repaired():
+    """Turno N morreu no loop de tools e o N+1 morreu antes de salvar o reparo."""
+    model = FakeModel(["ok"])
+    graph = graph_for(model, FakeWhatsApp())
+    cfg = {"configurable": {"thread_id": "a"}}
+    dead = [HumanMessage("oi"), _dead_tool_call(), HumanMessage("alô?")]
+    await graph.aupdate_state(cfg, {"chat_id": "a", "messages": dead, "reply": ""})
+
+    await run(graph, "a", "tem alguém?")
+
+    sent = model.calls[0][1:]
+    assert [type(m).__name__ for m in sent] == ["HumanMessage", "AIMessage", "HumanMessage", "HumanMessage"]
+    assert _no_tool_traces(sent)
+
+
+async def test_tools_with_empty_final_reply_keep_the_record():
+    """As tools rodaram (ex.: marcação) e a resposta final veio vazia: o resultado não pode sumir."""
+    booked = "Consulta agendada para segunda (id=ev1)."
+    stripped_call = AIMessage(
+        content=[{"type": "tool_use", "id": "t1", "name": "agendar_consulta", "input": {}}],
+        tool_calls=[{"name": "agendar_consulta", "id": "t1", "args": {}}],
+    )
+    model = FakeModel(["Sua consulta já está marcada."])
+    graph = graph_for(model, FakeWhatsApp())
+    cfg = {"configurable": {"thread_id": "a"}}
+    state = [HumanMessage("marca pra mim"), stripped_call, ToolMessage(content=booked, tool_call_id="t1")]
+    await graph.aupdate_state(cfg, {"chat_id": "a", "messages": state, "reply": ""})
+
+    await run(graph, "a", "e aí, marcou?")
+
+    sent = model.calls[0][1:]
+    assert [type(m).__name__ for m in sent] == ["HumanMessage", "AIMessage", "HumanMessage"]
+    assert f"agendar_consulta → «{booked}»" in sent[1].text
+    assert _no_tool_traces(sent)
 
 
 async def test_stray_thinking_in_older_messages_is_stripped_on_next_turn():

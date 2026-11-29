@@ -39,6 +39,7 @@ from app.db.clinic import ClinicRepository
 logger = logging.getLogger(__name__)
 
 THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
+INTERRUPTED_TURN_NOTE = "[Registro interno: este turno foi interrompido e nenhuma resposta foi enviada ao paciente."
 
 
 class MessageSender(Protocol):
@@ -83,32 +84,44 @@ def without_thinking(message: AIMessage) -> AIMessage:
     return message.model_copy(update={"content": content})
 
 
-def repair_previous_turn(messages: list[AnyMessage]) -> list[AnyMessage]:
-    """Atualizações de estado que consertam o turno anterior, se ele morreu no meio do loop de tools.
+def _tool_summary(call: dict, results: dict[str, ToolMessage]) -> str:
+    result = results.get(call.get("id", ""))
+    outcome = f"«{result.text}»" if result is not None else "interrompida, sem resultado"
+    return f"{call.get('name', 'ferramenta')} → {outcome}"
 
-    Entre a penúltima e a última mensagem do usuário só pode haver o ciclo completo do turno
-    anterior, terminado por uma resposta final do modelo. Se sobrou um pedido de tool (com thinking)
-    sem resposta final, reenviá-lo ao Claude daria 400 em todo turno seguinte: o segmento é removido
-    (as duas mensagens do usuário ficam; o langchain-anthropic as junta). Blocos de thinking que
-    sobrarem em mensagens anteriores ao turno atual também são removidos.
+
+def repair_previous_turn(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """Atualizações de estado que consertam turnos anteriores que não chegaram a uma resposta final.
+
+    Um turno completo termina numa resposta do modelo sem tool calls, e o fim do turno já tira o
+    thinking. Se um turno morreu no loop de tools (deploy, queda do banco, limite de passos) ou a
+    resposta final veio vazia, sobram pedidos de tool sem resposta final, às vezes com thinking:
+    reenviá-los ao Claude daria 400 em todo turno seguinte.
+
+    Cada um desses trechos, entre duas mensagens do usuário e antes da atual, vira texto no lugar:
+    o pedido de tool (mesmo id) passa a ser uma nota com as tools executadas e seus resultados, e as
+    ToolMessages saem. Assim a conversa volta a ser válida sem perder o registro do que já foi feito
+    (ex.: uma consulta marcada). Thinking que sobrar em turnos completos também é removido.
     """
     human_indexes = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
-    if not human_indexes:
-        return []
-    current = human_indexes[-1]
     updates: list[AnyMessage] = []
-    removed: set[int] = set()
-    if len(human_indexes) > 1:
-        segment = range(human_indexes[-2] + 1, current)
-        used_tools = any(
-            isinstance(messages[i], ToolMessage) or getattr(messages[i], "tool_calls", None) for i in segment
-        )
-        last = messages[segment[-1]] if segment else None
+    for start, end in zip(human_indexes, human_indexes[1:]):
+        segment = messages[start + 1 : end]
+        last = segment[-1] if segment else None
         finished = isinstance(last, AIMessage) and not last.tool_calls
-        if used_tools and not finished:
-            removed = set(segment)
-            updates = [RemoveMessage(id=messages[i].id) for i in segment]
-    updates += [without_thinking(m) for i, m in enumerate(messages[:current]) if i not in removed and has_thinking(m)]
+        used_tools = any(isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) for m in segment)
+        if not used_tools or finished:
+            updates += [without_thinking(m) for m in segment if has_thinking(m)]
+            continue
+        results = {m.tool_call_id: m for m in segment if isinstance(m, ToolMessage)}
+        for m in segment:
+            if isinstance(m, ToolMessage):
+                updates.append(RemoveMessage(id=m.id))
+            elif isinstance(m, AIMessage) and m.tool_calls:
+                calls = "; ".join(_tool_summary(c, results) for c in m.tool_calls)
+                updates.append(AIMessage(content=f"{INTERRUPTED_TURN_NOTE} Ferramentas executadas: {calls}]", id=m.id))
+            elif has_thinking(m):
+                updates.append(without_thinking(m))
     return updates
 
 
@@ -138,8 +151,8 @@ def build_graph(
                 logger.exception("Falha ao carregar o contexto do contato %s", state["chat_id"])
                 patients = []
         repairs = repair_previous_turn(state["messages"])
-        if any(isinstance(m, RemoveMessage) for m in repairs):
-            logger.warning("Turno anterior incompleto descartado em %s", state["chat_id"])
+        if any(isinstance(m, AIMessage) and m.text.startswith(INTERRUPTED_TURN_NOTE) for m in repairs):
+            logger.warning("Turno anterior incompleto convertido em registro em %s", state["chat_id"])
         return {"known_patients": patients, "contact_name": contact_name, "messages": repairs}
 
     async def agent(state: ChatState) -> dict:
