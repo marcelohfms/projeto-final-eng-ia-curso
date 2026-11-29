@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from langgraph.checkpoint.memory import InMemorySaver
+from psycopg_pool import AsyncConnectionPool
 
 from app.agent.graph import build_graph
 from app.agent.llm import build_chat_model
@@ -21,6 +22,7 @@ from app.db.clinic import PostgresClinicRepository
 from app.db.dashboard import CachedDashboard, PostgresDashboard
 from app.db.migrations import apply_migrations
 from app.db.pool import build_checkpointer, open_pool
+from app.rag.factory import build_knowledge_base
 from app.integrations.google.calendar import GoogleCalendarClient
 from app.integrations.google.oauth import GoogleOAuth
 from app.whatsapp.client import UazapiClient
@@ -38,6 +40,7 @@ def _build_inbox(
     checkpointer,
     clinic: PostgresClinicRepository | None,
     prune,
+    pool: AsyncConnectionPool | None = None,
 ) -> Inbox:
     prompt = PromptFile.load(settings.prompt_file)
     logger.info("Prompt %s: modelo=%s effort=%s", prompt.name, prompt.model, prompt.effort)
@@ -55,6 +58,13 @@ def _build_inbox(
     else:
         logger.info("Agenda Google conectada: %d tools de agendamento", len(tools))
 
+    knowledge = None
+    if pool is not None and settings.openai_api_key:
+        knowledge = build_knowledge_base(pool, openai_api_key=settings.openai_api_key, model=prompt.model)
+        logger.info("Base de conhecimento ligada: RAG por especialidade")
+    else:
+        logger.warning("RAG desligado: precisa de DATABASE_URL e OPENAI_API_KEY")
+
     graph = build_graph(
         model,
         uazapi,
@@ -65,6 +75,7 @@ def _build_inbox(
         history_limit=settings.history_limit,
         checkpointer=checkpointer,
         clinic=clinic,
+        knowledge=knowledge,
     )
     return Inbox(graph, uazapi, debounce_seconds=settings.debounce_seconds, prune=prune)
 
@@ -120,7 +131,7 @@ def create_app(
                 uazapi = UazapiClient(current.uazapi_base_url, current.uazapi_token)
                 owned.append(uazapi)
                 current_inbox = _build_inbox(
-                    current, agenda, uazapi, checkpointer=checkpointer, clinic=clinic, prune=prune
+                    current, agenda, uazapi, checkpointer=checkpointer, clinic=clinic, prune=prune, pool=pool
                 )
 
             app.state.settings = current

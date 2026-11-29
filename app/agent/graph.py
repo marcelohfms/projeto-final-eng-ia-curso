@@ -1,9 +1,16 @@
-"""Grafo LangGraph do atendimento, com tools de agendamento.
+"""Grafo LangGraph do atendimento, com RAG por especialidade e tools de agendamento.
 
-    START -> load_context -> agent -> (pediu tool?) ── sim ──> tools -> agent
-                       │
+    START -> load_context -> rotear_especialidade ─┬─ especialidade ─> buscar_documentos ─┐
+                                                   └─ nenhuma ─────────────────────────────┴─> agent
+    agent -> (pediu tool?) ── sim ──> tools -> agent
                        ├─ resposta final ──> send_reply -> END
                        └─ resposta vazia ──> END
+
+Sem base de conhecimento (sem banco ou sem OPENAI_API_KEY), `load_context` vai direto ao `agent`.
+O roteamento e a busca também rodam uma vez por turno, antes do `agent`: os trechos entram no
+prompt do sistema, que precisa ficar igual em todas as chamadas do turno. Os trechos acompanham a
+conversa até uma nova pergunta de especialidade trazer outros: se sumissem numa pergunta geral, o
+modelo deixaria de ver a base das respostas que já deu (e chegou a desmenti-las nos testes).
 
 O nó `load_context` roda uma vez por turno, antes do `agent`: registra o contato e carrega os
 primeiros nomes dos pacientes que esse número já trouxe. Assim o prompt do sistema fica idêntico
@@ -21,6 +28,7 @@ MessagesState. Ao fim de cada turno:
   histórico anterior mudou (a janela deslizante) retorna 400.
 """
 
+import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from typing import Protocol
@@ -35,10 +43,13 @@ from langgraph.prebuilt import ToolNode
 from app.agent.llm import to_reply_message
 from app.agent.prompts import PromptFile, today_pt_br
 from app.db.clinic import ClinicRepository
+from app.rag.knowledge import KnowledgeBase
+from app.rag.specialties import ESPECIALIDADES
 
 logger = logging.getLogger(__name__)
 
 THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
+RAG_STEP_TIMEOUT = 25.0  # teto (s) para rotear e para buscar; estourou, o turno segue sem RAG
 INTERRUPTED_TURN_NOTE = "[Registro interno: este turno foi interrompido e nenhuma resposta foi enviada ao paciente."
 
 
@@ -50,6 +61,11 @@ class ChatState(MessagesState):
     chat_id: str
     contact_name: str
     known_patients: list[str]
+    rota: str  # especialidade da pergunta DESTE turno, ou "" (decide se há busca)
+    rota_consulta: str  # pergunta autossuficiente usada na busca (resolve "e quanto custa?")
+    especialidade: str  # especialidade dos trechos em `rag_context`
+    rag_context: list[dict]  # trechos da base de conhecimento (ficam até a próxima busca)
+    rag_origem: str  # id da mensagem do paciente que gerou a busca; saiu da janela, o contexto sai junto
     reply: str
 
 
@@ -135,6 +151,7 @@ def build_graph(
     history_limit: int = 20,
     checkpointer: BaseCheckpointSaver | None = None,
     clinic: ClinicRepository | None = None,
+    knowledge: KnowledgeBase | None = None,
 ):
     """`scheduling_available` diz, a cada turno, se as tools podem ser usadas (ex.: agenda conectada)."""
     model_with_tools = model.bind_tools(list(tools)) if tools else model
@@ -153,7 +170,39 @@ def build_graph(
         repairs = repair_previous_turn(state["messages"])
         if any(isinstance(m, AIMessage) and m.text.startswith(INTERRUPTED_TURN_NOTE) for m in repairs):
             logger.warning("Turno anterior incompleto convertido em registro em %s", state["chat_id"])
-        return {"known_patients": patients, "contact_name": contact_name, "messages": repairs}
+        update = {
+            "known_patients": patients,
+            "contact_name": contact_name,
+            "messages": repairs,
+            "rota": "",
+            "rota_consulta": "",
+        }
+        origem = state.get("rag_origem")
+        if origem and not any(m.id == origem for m in state["messages"]):
+            # A pergunta que trouxe os trechos já saiu do histórico: não faz sentido mantê-los no prompt.
+            update.update({"rag_context": [], "especialidade": "", "rag_origem": ""})
+        return update
+
+    async def rotear_especialidade(state: ChatState) -> dict:
+        try:
+            rota = await asyncio.wait_for(knowledge.route(state["messages"]), RAG_STEP_TIMEOUT)
+        except Exception:
+            logger.exception("Falha ao rotear a pergunta de %s", state["chat_id"])
+            return {"rota": ""}
+        return {"rota": rota.especialidade or "", "rota_consulta": rota.consulta}
+
+    def depois_do_roteamento(state: ChatState) -> str:
+        return "buscar_documentos" if state.get("rota") else "agent"
+
+    async def buscar_documentos(state: ChatState) -> dict:
+        origem = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
+        query = state.get("rota_consulta") or (origem.text if origem else "")
+        try:
+            trechos = await asyncio.wait_for(knowledge.lookup(query, state["rota"]), RAG_STEP_TIMEOUT)
+        except Exception:
+            logger.exception("Falha na busca da base de conhecimento (%s)", state["rota"])
+            return {}  # mantém os trechos anteriores, se houver
+        return {"especialidade": state["rota"], "rag_context": trechos, "rag_origem": origem.id if origem else ""}
 
     async def agent(state: ChatState) -> dict:
         use_tools = bool(tools) and available()
@@ -162,6 +211,9 @@ def build_graph(
             variables["contact_name"] = state["contact_name"]
         if state.get("known_patients"):
             variables["known_patients"] = state["known_patients"]
+        if state.get("rag_context"):
+            variables["rag_context"] = state["rag_context"]
+            variables["rag_especialidade"] = ESPECIALIDADES.get(state["especialidade"], state["especialidade"])
         prompt_messages = await prompt.render(variables)
 
         # O histórico já chega podado ao fim de cada turno; não cortamos no meio do turno,
@@ -197,9 +249,16 @@ def build_graph(
         .add_node("agent", agent)
         .add_node("send_reply", send_reply)
         .add_edge(START, "load_context")
-        .add_edge("load_context", "agent")
         .add_edge("send_reply", END)
     )
+    if knowledge is not None:
+        builder.add_node("rotear_especialidade", rotear_especialidade)
+        builder.add_node("buscar_documentos", buscar_documentos)
+        builder.add_edge("load_context", "rotear_especialidade")
+        builder.add_conditional_edges("rotear_especialidade", depois_do_roteamento, ["buscar_documentos", "agent"])
+        builder.add_edge("buscar_documentos", "agent")
+    else:
+        builder.add_edge("load_context", "agent")
     destinations = ["send_reply", END]
     if tools:
         # handle_tool_errors=True: falhas inesperadas (ex.: API do Google fora) voltam ao modelo

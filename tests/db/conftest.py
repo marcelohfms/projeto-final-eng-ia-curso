@@ -19,6 +19,8 @@ async def db_pool():
             await conn.execute("drop schema if exists clinica cascade")
             await conn.execute("drop schema if exists langgraph cascade")
         await apply_migrations(pool)
+        async with pool.connection() as conn:
+            await conn.execute("truncate table public.documents restart identity")
         yield pool
     finally:
         await pool.close()

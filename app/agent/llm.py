@@ -28,6 +28,14 @@ def build_chat_model(*, model: str, effort: str | None = None, max_tokens: int =
     )
 
 
+def build_helper_model(*, model: str, max_tokens: int = 1024, timeout: float = 15.0) -> ChatAnthropic:
+    """Modelo auxiliar para passos curtos com saída estruturada (roteamento, reranking): sem thinking.
+
+    Timeout curto e um só retry: é um passo opcional antes da resposta; se travar, o turno segue sem ele.
+    """
+    return ChatAnthropic(model=model, max_tokens=max_tokens, timeout=timeout, max_retries=1)
+
+
 def to_reply_message(response: AIMessage) -> AIMessage:
     """Converte a resposta do modelo na mensagem que vai para o histórico e para o WhatsApp.
 

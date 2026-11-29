@@ -12,7 +12,7 @@ async def test_migrations_are_idempotent(db_pool):
     assert await apply_migrations(db_pool) == []  # a fixture já aplicou
     async with db_pool.connection() as conn:
         rows = await (await conn.execute("select versao from clinica.schema_migrations")).fetchall()
-    assert [r["versao"] for r in rows] == ["0001_clinica", "0002_relatorios"]
+    assert [r["versao"] for r in rows] == ["0001_clinica", "0002_relatorios", "0003_documents_rag"]
 
 
 async def test_business_tables_have_rls(db_pool):

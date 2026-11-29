@@ -34,7 +34,7 @@ config:
   effort: low
 ---
 {{role "system"}}
-prompt de sistema{{#if contact_name}} para {{contact_name}}{{/if}}{{#if known_patients}} | pacientes: {{#each known_patients}}{{this}};{{/each}}{{/if}}
+prompt de sistema{{#if contact_name}} para {{contact_name}}{{/if}}{{#if known_patients}} | pacientes: {{#each known_patients}}{{this}};{{/each}}{{/if}}{{#if rag_context}} | rag {{rag_especialidade}}: {{#each rag_context}}{{{titulo}}};{{/each}}{{/if}}
 """
 )
 
@@ -286,3 +286,38 @@ class FakeClinicRepository:
     async def record_cancellation(self, evento_id: str) -> bool:
         self._record("record_cancellation", evento_id)
         return self.cancellation_result
+
+
+class FakeKnowledge:
+    """Base de conhecimento falsa: roteia para `especialidade` e devolve `trechos`."""
+
+    def __init__(
+        self,
+        especialidade: str | None = None,
+        trechos: list[dict] | None = None,
+        error: Exception | None = None,
+        lookup_error: Exception | None = None,
+        consulta: str = "",
+    ):
+        self.especialidade = especialidade
+        self.lookup_error = lookup_error
+        self.consulta = consulta
+        self.trechos = trechos if trechos is not None else [{"titulo": "Doc 1", "secao": "S", "conteudo": "texto"}]
+        self.error = error
+        self.routed: list[list] = []
+        self.lookups: list[tuple[str, str]] = []
+
+    async def route(self, messages):
+        from app.rag.llm_steps import Rota
+
+        self.routed.append(list(messages))
+        if self.error:
+            raise self.error
+        last = next((m.text for m in reversed(messages) if m.type == "human"), "")
+        return Rota(self.especialidade, self.consulta or last)
+
+    async def lookup(self, query, especialidade):
+        self.lookups.append((query, especialidade))
+        if self.lookup_error:
+            raise self.lookup_error
+        return self.trechos
