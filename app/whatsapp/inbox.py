@@ -1,4 +1,4 @@
-"""Processa mensagens recebidas: deduplica, agrupa rajadas (debounce) e executa o grafo.
+"""Caixa de entrada do WhatsApp: processa mensagens recebidas: deduplica, agrupa rajadas (debounce) e executa o grafo.
 
 Debounce: cada mensagem entra no buffer da conversa e espera `debounce_seconds`.
 Se outra mensagem do mesmo chat chegar nesse intervalo, só a mais recente segue;
@@ -12,14 +12,14 @@ from collections import OrderedDict, defaultdict
 
 from langchain_core.messages import HumanMessage
 
-from app.webhook import IncomingMessage
+from app.whatsapp.payload import IncomingMessage
 
 logger = logging.getLogger(__name__)
 
 ERROR_FALLBACK = "Desculpe, tive um problema para responder agora. Pode tentar de novo em instantes?"
 
 
-class Bot:
+class Inbox:
     def __init__(self, graph, whatsapp, *, debounce_seconds: float = 1.0, dedup_size: int = 5000) -> None:
         self._graph = graph
         self._whatsapp = whatsapp

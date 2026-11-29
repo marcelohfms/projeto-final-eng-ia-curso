@@ -26,8 +26,8 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
-from app.llm import to_reply_message
-from app.prompts import PromptFile, today_pt_br
+from app.agent.llm import to_reply_message
+from app.agent.prompts import PromptFile, today_pt_br
 
 THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
 

@@ -8,7 +8,7 @@ import asyncio
 import json
 
 from app.config import get_settings
-from app.uazapi import UazapiClient
+from app.whatsapp.client import UazapiClient
 
 
 async def main() -> None:

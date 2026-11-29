@@ -8,9 +8,9 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
-from app.google_calendar import GoogleCalendarClient
-from app.google_oauth import TokenStore
-from app.prompts import DEFAULT_PROMPT_FILE
+from app.agent.prompts import DEFAULT_PROMPT_FILE
+from app.integrations.google.calendar import GoogleCalendarClient
+from app.integrations.google.oauth import TokenStore
 
 load_dotenv()
 

@@ -32,7 +32,7 @@ WhatsApp ──► UAZAPI ──POST /webhook──► FastAPI
 | `reagendar_consulta` | Muda o horário de um evento existente e avisa os convidados. |
 | `cancelar_consulta` | Remove o evento e avisa os convidados. |
 
-Regras da agenda, em [app/scheduling.py](app/scheduling.py):
+Regras da agenda, em [app/scheduling/rules.py](app/scheduling/rules.py):
 - Atendimento de segunda a sexta, das 9h às 18h, em blocos de 1 hora (o último começa às 17h).
 - A manhã vai até as 12h.
 - É preciso marcar com pelo menos 1 hora de antecedência.
@@ -69,26 +69,35 @@ Segurança:
 
 ## Estrutura
 
-| Arquivo | Função |
-|---|---|
-| `app/main.py` | FastAPI: `POST /webhook`, `GET /health` e rotas OAuth do Google |
-| `app/webhook.py` | Lê o payload do evento `messages` e aplica os filtros |
-| `app/bot.py` | Deduplicação, debounce, lock por conversa, presença "digitando" e mensagem de erro |
-| `app/graph.py` | Grafo LangGraph (estado, nós e arestas) |
-| `app/llm.py` | Configuração do `ChatAnthropic` e normalização da resposta (texto, recusa) |
-| `app/scheduling.py` | Regras de horário e as 5 tools de agendamento |
-| `app/google_oauth.py` | Fluxo OAuth do app (`/oauth/google/start` e `/callback`, PKCE) e armazenamento do token |
-| `app/google_calendar.py` | Cliente da Google Calendar API (OAuth com refresh token) |
-| `app/uazapi.py` | Cliente da UAZAPI (`/send/text`, `/message/presence`, `/webhook`) |
-| `app/config.py` | Variáveis de ambiente |
-| `app/prompts.py` | Carrega e renderiza arquivos `.prompt` (Dotprompt) |
-| `prompts/clinica.prompt` | Prompt da Clínica Aurora, uma clínica fictícia (padrão) |
-| `prompts/atendimento.prompt` | Prompt genérico de atendimento |
-| `scripts/chat_local.py` | Conversa com o bot no terminal, sem WhatsApp |
-| `scripts/configure_webhook.py` | Configura o webhook da instância na UAZAPI |
-| `scripts/google_auth.py` | Autoriza o acesso ao Google Calendar e grava o refresh token no `.env` |
-| `Dockerfile` | Imagem de produção (uv, Python 3.13, usuário sem root) |
-| `.github/workflows/deploy.yml` | Roda os testes e dispara o deploy no Easypanel a cada push na `main` |
+```
+app/
+├── main.py                  # monta o FastAPI: cria as dependências e registra as rotas
+├── config.py                # variáveis de ambiente
+├── api/                     # rotas HTTP (finas: validam e delegam)
+│   ├── webhook.py           # POST /webhook da UAZAPI
+│   └── oauth.py             # /oauth/google/start e /oauth/google/callback
+├── whatsapp/                # canal WhatsApp (UAZAPI)
+│   ├── client.py            # cliente da UAZAPI (/send/text, /message/presence, /webhook)
+│   ├── payload.py           # lê o evento `messages` e aplica os filtros
+│   └── inbox.py             # deduplicação, debounce, lock por conversa, "digitando…"
+├── agent/                   # LangGraph + Claude
+│   ├── graph.py             # grafo (agent ⇄ tools → send_reply), poda do histórico
+│   ├── llm.py               # ChatAnthropic e normalização da resposta (texto, recusa)
+│   ├── prompts.py           # carrega e renderiza arquivos .prompt (Dotprompt)
+│   └── tools/
+│       └── scheduling.py    # as 5 tools de agendamento
+├── scheduling/
+│   └── rules.py             # regras da agenda, sem I/O: horários, turnos, sorteio
+└── integrations/google/
+    ├── calendar.py          # cliente da Google Calendar API (refresh token)
+    └── oauth.py             # fluxo OAuth (PKCE) e armazenamento do token
+
+prompts/                     # clinica.prompt (padrão, clínica fictícia) e atendimento.prompt
+scripts/                     # chat_local, configure_webhook, google_auth
+tests/                       # espelha app/; fakes compartilhados em tests/fakes.py
+Dockerfile                   # imagem de produção (uv, Python 3.13, sem root, volume /data)
+.github/workflows/deploy.yml # testes + deploy no Easypanel a cada push na main
+```
 
 ## Como rodar
 

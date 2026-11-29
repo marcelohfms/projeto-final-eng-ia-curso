@@ -2,7 +2,7 @@ from datetime import datetime
 
 import pytest
 
-from app.prompts import DEFAULT_PROMPT_FILE, PROMPTS_DIR, PromptFile, today_pt_br
+from app.agent.prompts import DEFAULT_PROMPT_FILE, PROMPTS_DIR, PromptFile, today_pt_br
 
 
 def make(header: str, body: str = '{{role "system"}}\nolá') -> str:
@@ -59,3 +59,13 @@ async def test_repo_prompts_are_valid(path):
 async def test_clinic_prompt_without_contact_name():
     msgs = await PromptFile.load(DEFAULT_PROMPT_FILE).render({"today": "hoje"})
     assert "nome do contato" not in msgs[0].content
+
+
+async def test_clinic_prompt_switches_on_scheduling_flag():
+    from app.agent.prompts import DEFAULT_PROMPT_FILE
+
+    prompt = PromptFile.load(DEFAULT_PROMPT_FILE)
+    on = (await prompt.render({"today": "hoje", "scheduling_enabled": True}))[0].content
+    off = (await prompt.render({"today": "hoje", "scheduling_enabled": False}))[0].content
+    assert "buscar_horarios" in on and "não tem acesso à agenda" not in on
+    assert "buscar_horarios" not in off and "não tem acesso à agenda" in off

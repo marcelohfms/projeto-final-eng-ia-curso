@@ -12,11 +12,11 @@ from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
+from app.agent.graph import build_graph
+from app.agent.llm import build_chat_model
+from app.agent.prompts import DEFAULT_PROMPT_FILE, PromptFile
+from app.agent.tools.scheduling import build_scheduling_tools
 from app.config import build_calendar, calendar_settings_from_env
-from app.graph import build_graph
-from app.llm import build_chat_model
-from app.prompts import DEFAULT_PROMPT_FILE, PromptFile
-from app.scheduling import build_scheduling_tools
 
 
 class TerminalSender:
