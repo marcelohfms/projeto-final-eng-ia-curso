@@ -5,9 +5,10 @@ Toda tool que mexe em agendamentos recebe o `chat_id` da conversa pelo estado do
 """
 
 import asyncio
+import logging
 import random
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta
 from typing import Annotated, Literal, Protocol
 
@@ -15,6 +16,7 @@ import httpx
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import InjectedState
 
+from app.db.clinic import BookingRecord, ClinicRepository
 from app.scheduling.rules import (
     MIN_LEAD_TIME,
     SLOT_DURATION,
@@ -32,6 +34,8 @@ from app.scheduling.rules import (
     slot_id,
 )
 from app.whatsapp.payload import phone_from_chat_id
+
+logger = logging.getLogger(__name__)
 
 LOOKAHEAD_FOR_LISTING = timedelta(days=180)
 CHAT_ID_PROPERTY = "whatsapp_chat_id"
@@ -51,6 +55,7 @@ class CalendarGateway(Protocol):
 def build_scheduling_tools(
     calendar: CalendarGateway,
     *,
+    clinic: ClinicRepository | None = None,
     rng: random.Random | None = None,
     clock: Callable[[], datetime] | None = None,
     event_location: str = "",
@@ -59,6 +64,13 @@ def build_scheduling_tools(
     clock = clock or (lambda: datetime.now(TZ))
     # Serializa marcações e remarcações: evita dois contatos pegarem o mesmo horário ao mesmo tempo.
     booking_lock = asyncio.Lock()
+
+    async def _record(action: str, call: Awaitable, **context) -> None:
+        """Grava no banco depois da agenda; uma falha é só logada e nunca muda o que a tool devolve."""
+        try:
+            await call
+        except Exception:
+            logger.exception("Falha ao gravar %s no banco", action, extra=context)
 
     async def _busy_for(day: date, *, ignore_event_id: str | None = None) -> list[tuple[datetime, datetime]]:
         start = datetime.combine(day, time(0), tzinfo=TZ)
@@ -130,6 +142,7 @@ def build_scheduling_tools(
         convenio: str,
         tipo_consulta: Literal["primeira consulta", "retorno"],
         chat_id: Annotated[str, InjectedState("chat_id")],
+        contact_name: Annotated[str, InjectedState("contact_name")],
         email: str | None = None,
     ) -> str:
         """Agenda a consulta criando o evento na agenda da clínica.
@@ -175,6 +188,26 @@ def build_scheduling_tools(
             if email:
                 body["attendees"] = [{"email": email.strip()}]
             event = await calendar.create_event(body, send_updates="all" if email else "none")
+
+        if clinic:
+            await _record(
+                "agendamento",
+                clinic.record_booking(
+                    BookingRecord(
+                        chat_id=chat_id,
+                        contact_name=contact_name,
+                        nome_paciente=nome_paciente,
+                        convenio=convenio,
+                        email=email.strip() if email else None,
+                        evento_id=event["id"],
+                        especialidade=especialidade,
+                        tipo_consulta=tipo_consulta,
+                        inicio=slot,
+                        fim=slot + SLOT_DURATION,
+                    )
+                ),
+                evento_id=event["id"],
+            )
 
         invite = " Convite enviado por e-mail." if email else ""
         return f"Consulta agendada para {describe_slot(slot)} (id={event['id']}).{invite}"
@@ -224,6 +257,12 @@ def build_scheduling_tools(
                 },
                 send_updates="all",
             )
+        if clinic:
+            await _record(
+                "remarcação",
+                clinic.record_reschedule(evento_id, slot, slot + SLOT_DURATION),
+                evento_id=evento_id,
+            )
         return f"Consulta remarcada para {describe_slot(slot)}."
 
     @tool
@@ -237,7 +276,40 @@ def build_scheduling_tools(
         if event is None:
             return "Consulta não encontrada para este contato. Use consultar_agendamentos."
         await calendar.delete_event(evento_id, send_updates="all")
+        if clinic:
+            await _record("cancelamento", clinic.record_cancellation(evento_id), evento_id=evento_id)
         when = describe_slot(datetime.fromisoformat(event["start"]["dateTime"]))
         return f"Consulta de {when} cancelada."
 
-    return [buscar_horarios, agendar_consulta, consultar_agendamentos, reagendar_consulta, cancelar_consulta]
+    tools = [buscar_horarios, agendar_consulta, consultar_agendamentos, reagendar_consulta, cancelar_consulta]
+    if clinic is None:
+        return tools
+
+    @tool
+    async def dados_paciente(nome: str, chat_id: Annotated[str, InjectedState("chat_id")]) -> str:
+        """Consulta o cadastro de um paciente deste contato (convênio, e-mail e última consulta).
+
+        Só chame depois que a pessoa indicou para qual paciente é o atendimento.
+
+        Args:
+            nome: nome do paciente, como a pessoa informou (primeiro nome ou nome completo).
+        """
+        try:
+            paciente = await clinic.patient_details(chat_id, nome)
+        except Exception:
+            logger.exception("Falha ao consultar o cadastro do paciente", extra={"chat_id": chat_id})
+            return "Não consegui consultar o cadastro agora; pergunte os dados ao paciente."
+        if paciente is None:
+            return "Paciente não encontrado para este número; confirme o nome completo ou trate como paciente novo."
+        if paciente.ultima_consulta is None:
+            ultima = "nenhuma"
+        else:
+            ultima = f"{paciente.ultima_especialidade} em {describe_slot(paciente.ultima_consulta)}"
+        return (
+            f"Cadastro de {paciente.nome}:\n"
+            f"- Convênio: {paciente.convenio or 'não informado'}\n"
+            f"- E-mail: {paciente.email or 'não informado'}\n"
+            f"- Última consulta: {ultima}"
+        )
+
+    return [*tools, dados_paciente]

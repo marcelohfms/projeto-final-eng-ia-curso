@@ -175,8 +175,8 @@ class FakeCalendar:
         self.sent_updates.append(("delete", send_updates))
 
 
-def tools_for(calendar, *, now=NOW, seed=0):
-    tools = build_scheduling_tools(calendar, rng=random.Random(seed), clock=lambda: now)
+def tools_for(calendar, *, clinic=None, now=NOW, seed=0):
+    tools = build_scheduling_tools(calendar, clinic=clinic, rng=random.Random(seed), clock=lambda: now)
     return {t.name: t for t in tools}
 
 
