@@ -34,7 +34,7 @@ config:
   effort: low
 ---
 {{role "system"}}
-prompt de sistema{{#if contact_name}} para {{contact_name}}{{/if}}{{#if known_patients}} | pacientes: {{#each known_patients}}{{this}};{{/each}}{{/if}}
+prompt de sistema{{#if contact_name}} para {{contact_name}}{{/if}}{{#if known_patients}} | pacientes: {{#each known_patients}}{{this}};{{/each}}{{/if}}{{#if rag_context}} | rag {{rag_especialidade}}: {{#each rag_context}}{{{titulo}}};{{/each}}{{/if}}
 """
 )
 
@@ -286,3 +286,24 @@ class FakeClinicRepository:
     async def record_cancellation(self, evento_id: str) -> bool:
         self._record("record_cancellation", evento_id)
         return self.cancellation_result
+
+
+class FakeKnowledge:
+    """Base de conhecimento falsa: roteia para `especialidade` e devolve `trechos`."""
+
+    def __init__(self, especialidade: str | None = None, trechos: list[dict] | None = None, error: Exception | None = None):
+        self.especialidade = especialidade
+        self.trechos = trechos if trechos is not None else [{"titulo": "Doc 1", "secao": "S", "conteudo": "texto"}]
+        self.error = error
+        self.routed: list[list] = []
+        self.lookups: list[tuple[str, str]] = []
+
+    async def route(self, messages):
+        self.routed.append(list(messages))
+        if self.error:
+            raise self.error
+        return self.especialidade
+
+    async def lookup(self, query, especialidade):
+        self.lookups.append((query, especialidade))
+        return self.trechos

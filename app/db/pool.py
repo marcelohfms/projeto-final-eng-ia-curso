@@ -10,7 +10,8 @@ from app.db.migrations import secure_langgraph_tables
 
 async def _configure(conn: AsyncConnection) -> None:
     # O checkpointer usa nomes de tabela sem schema; as do LangGraph ficam em `langgraph`.
-    await conn.execute("SET search_path TO langgraph, public")
+    # `extensions` é onde o Supabase instala o pgvector (o tipo `vector` da tabela documents).
+    await conn.execute("SET search_path TO langgraph, public, extensions")
 
 
 async def open_pool(

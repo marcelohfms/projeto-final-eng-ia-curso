@@ -96,8 +96,8 @@ class Inbox:
                     "messages": [HumanMessage(content=text)],
                     "reply": "",
                 },
-                # recursion_limit: teto de passos do grafo por turno (cada ida às tools gasta 2).
-                {"configurable": {"thread_id": chat_id}, "recursion_limit": 20},
+                # recursion_limit: teto de passos do grafo por turno (cada ida às tools gasta 2; contexto e RAG, até 3).
+                {"configurable": {"thread_id": chat_id}, "recursion_limit": 25},
             )
         except Exception:
             logger.exception("Falha ao processar mensagem de %s", chat_id)

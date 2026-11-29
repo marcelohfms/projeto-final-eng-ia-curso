@@ -26,6 +26,7 @@ class Settings:
     # Postgres (Supabase, pooler em session mode). Vazio: o app roda com InMemorySaver e sem memória de paciente.
     database_url: str = ""
     database_open_timeout: float = 10.0  # espera máxima pela primeira conexão no startup
+    openai_api_key: str = ""  # embeddings do RAG; sem ela (ou sem banco) o bot roda sem a base de conhecimento
     # Google Calendar (OAuth). Sem client id/secret, o bot roda sem as tools de agendamento.
     google_client_id: str = ""
     google_client_secret: str = ""
@@ -63,6 +64,7 @@ def get_settings() -> Settings:
         # Espera após a última mensagem do contato antes de responder, para agrupar rajadas.
         debounce_seconds=float(os.getenv("DEBOUNCE_SECONDS", "1")),
         database_url=os.getenv("DATABASE_URL", ""),
+        openai_api_key=os.getenv("OPENAI_API_KEY", ""),
         **_google_env(),
     )
 

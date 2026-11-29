@@ -10,10 +10,15 @@ WhatsApp ──► UAZAPI ──POST /webhook──► FastAPI
                                           ▼ (tarefa em background)
                      Bot: deduplica, debounce (agrupa rajadas), "digitando…"
                                           ▼
-             LangGraph: START → agent ⇄ tools (Google Calendar) → send_reply → END
+             LangGraph: START → load_context → rotear_especialidade → [buscar_documentos]
+                        → agent ⇄ tools (Google Calendar) → send_reply → END
                                   │                                  │
                           Claude Haiku 5.5                  UAZAPI POST /send/text
 ```
+
+![Grafo](docs/grafo.png)
+
+O PNG é gerado por `uv run python -m scripts.draw_graph`.
 
 - O estado do grafo é um `MessagesState`. O histórico de cada conversa fica no checkpointer do LangGraph, com `thread_id = chatid`, e é podado com `RemoveMessage` para guardar só as últimas `HISTORY_LIMIT` mensagens.
 - O prompt fica em um arquivo `.prompt` no formato [Dotprompt](https://google.github.io/dotprompt/). O cabeçalho YAML define o modelo e o effort, e o corpo é um template Handlebars renderizado a cada turno com a data de hoje (`today`) e o nome do contato no WhatsApp (`contact_name`).
@@ -88,8 +93,28 @@ Views de relatório, no schema `clinica` (para consultar no SQL Editor ou em uma
 Para rodar os testes de banco (`tests/db`) localmente, suba um Postgres com Docker:
 
 ```bash
-docker run -d --name pg-teste -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgres:17
+docker run -d --name pg-teste -e POSTGRES_PASSWORD=postgres -p 5433:5432 pgvector/pgvector:pg17
 TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5433/postgres uv run pytest tests/db
+```
+
+## RAG por especialidade
+
+Perguntas sobre uma especialidade (o que ela atende, exames, procedimentos, preparo, valores, retorno, dúvidas comuns) recebem contexto da base de conhecimento da clínica, na tabela `public.documents` do Supabase.
+
+1. **Roteamento:** o nó `rotear_especialidade` pede ao Claude Haiku (saída estruturada, sem thinking) a especialidade da última mensagem, usando as anteriores para entender perguntas de seguimento. Assuntos gerais vão direto ao `agent`.
+2. **Busca híbrida** (`app/rag/retriever.py`), filtrada por `metadata->>'especialidade'`:
+   - semântica: 20 trechos mais próximos pelo embedding (`text-embedding-3-small`, distância de cosseno, índice HNSW);
+   - palavras-chave: 20 primeiros do full-text search em português (`fts`, índice GIN; termos combinados com OU e ordenados por `ts_rank_cd`);
+   - fusão com **RRF** (k=60) → 10 candidatos.
+3. **Reranking:** o Claude Haiku ordena os 10 candidatos pela utilidade para a pergunta; os **4 melhores** entram no prompt do sistema. Se o reranking falhar, vale a ordem do RRF.
+
+A busca roda uma vez por turno, antes do `agent`, e o contexto vale só para aquele turno. Sem `DATABASE_URL` ou sem `OPENAI_API_KEY`, o RAG fica desligado e o grafo pula esses nós.
+
+Os documentos ficam em `docs/rag/<especialidade>/*.md` (cabeçalho com `titulo` e `especialidade`; cada seção `## ` vira um trecho). Para recarregar a base:
+
+```bash
+uv run python -m scripts.ingest_documents --dry-run   # só confere a divisão em trechos
+uv run python -m scripts.ingest_documents             # backup em backups/ e substitui toda a tabela
 ```
 
 ## Estrutura
@@ -111,16 +136,19 @@ app/
 │   ├── prompts.py           # carrega e renderiza arquivos .prompt (Dotprompt)
 │   └── tools/
 │       └── scheduling.py    # as tools de agendamento e `dados_paciente`
-├── db/                      # Postgres (Supabase): pool, repositório de pacientes e migrações
+├── db/                      # Postgres (Supabase): pool, repositório de pacientes, painel e migrações
+├── rag/                     # RAG: roteamento, busca híbrida + RRF, reranking e carga dos documentos
 ├── scheduling/
 │   └── rules.py             # regras da agenda, sem I/O: horários, turnos, sorteio
 └── integrations/google/
     ├── calendar.py          # cliente da Google Calendar API (refresh token)
     └── oauth.py             # fluxo OAuth (PKCE) e armazenamento do token
 
-db/migrations/               # SQL das tabelas (schema clinica) e das views de relatório
+db/migrations/               # SQL das tabelas (clinica, documents) e das views de relatório
+docs/rag/                    # documentos da base de conhecimento, por especialidade
+docs/grafo.png               # desenho do grafo
 prompts/                     # clinica.prompt (padrão, clínica fictícia) e atendimento.prompt
-scripts/                     # chat_local, configure_webhook, google_auth
+scripts/                     # chat_local, configure_webhook, google_auth, ingest_documents, draw_graph
 tests/                       # espelha app/; fakes compartilhados em tests/fakes.py
 Dockerfile                   # imagem de produção (uv, Python 3.13, sem root, volume /data)
 .github/workflows/deploy.yml # testes + deploy no Easypanel a cada push na main
@@ -221,6 +249,7 @@ A **Clínica Aurora** é fictícia. Nomes, endereço, valores, convênios e regr
 | `GOOGLE_CALENDAR_ID` | `primary` | Agenda onde os eventos são criados |
 | `CALENDAR_EVENT_LOCATION` | (vazio) | Campo "local" dos eventos |
 | `DATABASE_URL` | (vazio) | Connection string do Session pooler do Supabase (porta 5432). Sem ela, o bot roda sem banco |
+| `OPENAI_API_KEY` | (vazio) | Embeddings do RAG (`text-embedding-3-small`). Sem ela, o RAG fica desligado |
 | `PROMPT_FILE` | `prompts/clinica.prompt` | Arquivo `.prompt` usado (define modelo, effort e instruções) |
 
 ## Limitações atuais

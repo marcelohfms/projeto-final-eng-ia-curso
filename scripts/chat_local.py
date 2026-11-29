@@ -20,6 +20,7 @@ from app.config import build_calendar, calendar_settings_from_env
 from app.db.clinic import PostgresClinicRepository
 from app.db.migrations import apply_migrations
 from app.db.pool import build_checkpointer, open_pool
+from app.rag.factory import build_knowledge_base
 
 
 class TerminalSender:
@@ -68,6 +69,10 @@ async def run_chat(pool) -> None:
         else []
     )
     print(f"Tools de agendamento: {'ativas' if tools else 'desligadas (agenda Google não conectada)'}")
+    knowledge = None
+    if pool is not None and os.getenv("OPENAI_API_KEY"):
+        knowledge = build_knowledge_base(pool, openai_api_key=os.environ["OPENAI_API_KEY"], model=prompt.model)
+    print(f"Base de conhecimento (RAG): {'ligada' if knowledge else 'desligada (precisa de DATABASE_URL e OPENAI_API_KEY)'}")
     graph = build_graph(
         model,
         TerminalSender(),
@@ -76,6 +81,7 @@ async def run_chat(pool) -> None:
         history_limit=int(os.getenv("HISTORY_LIMIT", "20")),
         checkpointer=checkpointer,
         clinic=clinic,
+        knowledge=knowledge,
     )
     config = {"configurable": {"thread_id": args.chat_id}, "recursion_limit": 20}
 
