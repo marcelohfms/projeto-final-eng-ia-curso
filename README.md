@@ -134,6 +134,7 @@ Métricas: hit@k (fração em que o trecho certo está entre os k primeiros), MR
 app/
 ├── main.py                  # monta o FastAPI: cria as dependências e registra as rotas
 ├── config.py                # variáveis de ambiente
+├── observability.py         # Langfuse: trace por turno, tags de problema, @observe do retriever
 ├── api/                     # rotas HTTP (finas: validam e delegam)
 │   ├── webhook.py           # POST /webhook da UAZAPI
 │   └── oauth.py             # /oauth/google/start e /oauth/google/callback
@@ -158,6 +159,7 @@ app/
 db/migrations/               # SQL das tabelas (clinica, documents) e das views de relatório
 docs/rag/                    # documentos da base de conhecimento, por especialidade
 docs/grafo.png               # desenho do grafo
+infra/langfuse/              # compose do Langfuse self-hosted para o Easypanel e gerador do .env
 evals/                       # avaliação do retriever: perguntas sintéticas, métricas e resultados
 prompts/                     # clinica.prompt (padrão, clínica fictícia) e atendimento.prompt
 scripts/                     # chat_local, configure_webhook, google_auth, ingest_documents, draw_graph
@@ -218,6 +220,48 @@ uv run pytest
 
 Rode com uma réplica só: o debounce, a deduplicação e o histórico ficam na memória do processo.
 
+## Observabilidade (Langfuse)
+
+Com `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` e `LANGFUSE_BASE_URL` definidas, cada turno vira um trace no Langfuse self-hosted. Sem elas, nada muda e nenhum dado sai do app. O código fica em [app/observability.py](app/observability.py). O SDK é o `langfuse` 5.x, que exige **servidor Langfuse 4.59 ou mais novo**. Para subir o servidor no Easypanel, use o compose de [infra/langfuse/](infra/langfuse/) (ver abaixo).
+
+- **Conversa = sessão.** `session_id` e `user_id` são o `chat_id`. Em **Sessions**, a conversa aparece turno a turno.
+- **Trace `turno`.** A entrada é o texto do paciente (já agrupado pelo debounce) e a saída é a resposta enviada. Dentro dele ficam:
+  - os nós do grafo (`load_context`, `rotear_especialidade`, `buscar_documentos`, `agent`, `tools`, `send_reply`), pelo `CallbackHandler` do LangChain;
+  - cada chamada ao Claude (resposta, roteador e reranking), com prompt, tokens, cache e custo;
+  - as tools de agenda, com argumentos e resultado;
+  - dentro de `buscar_documentos`, o span `busca_hibrida`, criado com `@observe`. Ele tem filhos: `embedding`, `sql_busca_semantica`, `sql_lexemas`, `sql_termos_frequentes` (só na primeira busca do processo), `sql_busca_palavras_chave`, `rrf` e `sql_carregar_trechos`. Cada span de SQL guarda o texto da consulta e os parâmetros (o vetor do embedding aparece só como `<vetor de N dimensões>`).
+- **Tags de problema.** Servem para filtrar as conversas que deram errado. Turnos com tag ficam com nível `WARNING`, ou `ERROR` no caso de `erro`.
+
+| Tag | Quando |
+|---|---|
+| `erro` | O grafo quebrou e o paciente recebeu a mensagem de erro |
+| `erro_tool` | Uma tool falhou (ex.: API do Google fora) e o erro voltou ao modelo |
+| `recusa` | O Claude recusou responder (`stop_reason = refusal`) |
+| `max_tokens` | A resposta foi cortada |
+| `sem_resposta` | O turno terminou sem resposta para o paciente |
+| `falha_rag` | O roteamento ou a busca falhou ou estourou o tempo, e o turno seguiu sem RAG |
+| `falha_rerank` | O reranking falhou e valeu a ordem do RRF |
+| `falha_banco` | Não foi possível carregar o cadastro do contato |
+| `turno_anterior_interrompido` | O turno anterior morreu no meio do loop de tools e foi convertido em registro |
+
+**Custo.** O Langfuse calcula o custo pelos tokens que o `ChatAnthropic` informa e pela tabela de preços da versão instalada. Se um modelo aparecer sem custo, cadastre o preço em **Project Settings > Models**. O embedding é enviado sem contagem de tokens (o `OpenAIEmbeddings` não informa), então fica sem custo: a `text-embedding-3-small` custa centavos por milhão de tokens.
+
+**Dados sensíveis.** Os traces levam o conteúdo das conversas: nomes, telefone (`chat_id`), e-mail, convênio e queixas de saúde. Por isso o Langfuse deve ser self-hosted, com o cadastro público desligado (`AUTH_DISABLE_SIGNUP=true` no `langfuse-web`).
+
+**Servidor no Easypanel (Compose).** [infra/langfuse/docker-compose.yml](infra/langfuse/docker-compose.yml) é o compose oficial do Langfuse v4, adaptado para um serviço **Compose** do Easypanel. Ele sobe tudo num serviço só: web, worker, Postgres, ClickHouse, Redis e MinIO. Só o `langfuse-web` fica público, e o resto só é acessível pela rede interna. A VPS precisa de pelo menos 4 vCPU e 16 GiB de RAM.
+
+1. Gere as variáveis com senhas aleatórias: `infra/langfuse/gerar-env.sh https://langfuse.seu-dominio.com`. Gere só uma vez: o Postgres grava a senha no volume no primeiro deploy, e trocar o `POSTGRES_PASSWORD` depois dá `password authentication failed`. Se isso acontecer, rode `ALTER USER postgres WITH PASSWORD '...'` com `psql` dentro do container `langfuse-postgres`.
+2. No Easypanel, crie um serviço **Compose**. Use como origem este repositório com build path `/infra/langfuse`, ou cole o arquivo inline.
+3. Em **Environment**, cole a saída do passo 1 e ligue **Create .env file**.
+4. Em **Domains**, crie o domínio com destino **Personalizado** e a URL `http://<projeto>_<serviço>-langfuse-web-1:3000`, que é o nome do container (ex.: `http://rabbitmq_langfuse-langfuse-web-1:3000`). Com o destino "Serviço", o Easypanel aponta para `<projeto>_<serviço>_langfuse-web`, um nome que não existe na rede, e o domínio responde "Service is not reachable". O compose já coloca o `langfuse-web` na rede `easypanel`. Faça o deploy: a primeira subida roda as migrações e leva alguns minutos.
+5. Abra o domínio, crie o seu usuário em **Sign up**, crie organização e projeto e gere as chaves em **Settings > API Keys**.
+6. Mude `AUTH_DISABLE_SIGNUP=true` e faça o redeploy.
+7. No serviço do bot, cadastre `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` e `LANGFUSE_BASE_URL` (o domínio do passo 4).
+
+O MinIO não é exposto. Traces de texto funcionam, mas upload de mídia nos traces e exportação em lote para S3 não.
+
+**Local.** O `scripts.chat_local` também manda traces quando as variáveis estão no `.env`. Use `LANGFUSE_TRACING_ENVIRONMENT=local` para separar esses traces dos de produção. Os testes nunca mandam traces: o `tests/conftest.py` força `LANGFUSE_TRACING_ENABLED=false`.
+
 ## Prompts (Dotprompt)
 
 ```
@@ -263,6 +307,9 @@ A **Clínica Aurora** é fictícia. Nomes, endereço, valores, convênios e regr
 | `DATABASE_URL` | (vazio) | Connection string do Session pooler do Supabase (porta 5432). Sem ela, o bot roda sem banco |
 | `OPENAI_API_KEY` | (vazio) | Embeddings do RAG (`text-embedding-3-small`). Sem ela, o RAG fica desligado |
 | `PROMPT_FILE` | `prompts/clinica.prompt` | Arquivo `.prompt` usado (define modelo, effort e instruções) |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | (vazio) | Chaves do projeto no Langfuse. Sem elas, o bot roda sem traces |
+| `LANGFUSE_BASE_URL` | (vazio) | Raiz do Langfuse self-hosted (ex.: `https://langfuse.seu-dominio`), sem `/api` |
+| `LANGFUSE_TRACING_ENVIRONMENT` | (vazio) | Ambiente dos traces (ex.: `producao`, `local`) |
 
 ## Limitações atuais
 

@@ -13,6 +13,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from app.observability import mark
 from app.rag.retriever import Chunk
 from app.rag.specialties import ESPECIALIDADES
 
@@ -113,6 +114,7 @@ class LLMReranker:
             order = result.ordem
         except Exception:
             logger.exception("Reranking falhou; usando a ordem do RRF")
+            mark("falha_rerank")
             order = []
         seen: list[int] = []
         for n in order:

@@ -43,6 +43,7 @@ from langgraph.prebuilt import ToolNode
 from app.agent.llm import to_reply_message
 from app.agent.prompts import PromptFile, today_pt_br
 from app.db.clinic import ClinicRepository
+from app.observability import mark
 from app.rag.knowledge import KnowledgeBase
 from app.rag.specialties import ESPECIALIDADES
 
@@ -166,10 +167,12 @@ def build_graph(
                 patients = await clinic.known_patients(state["chat_id"])
             except Exception:
                 logger.exception("Falha ao carregar o contexto do contato %s", state["chat_id"])
+                mark("falha_banco")
                 patients = []
         repairs = repair_previous_turn(state["messages"])
         if any(isinstance(m, AIMessage) and m.text.startswith(INTERRUPTED_TURN_NOTE) for m in repairs):
             logger.warning("Turno anterior incompleto convertido em registro em %s", state["chat_id"])
+            mark("turno_anterior_interrompido")
         update = {
             "known_patients": patients,
             "contact_name": contact_name,
@@ -188,6 +191,7 @@ def build_graph(
             rota = await asyncio.wait_for(knowledge.route(state["messages"]), RAG_STEP_TIMEOUT)
         except Exception:
             logger.exception("Falha ao rotear a pergunta de %s", state["chat_id"])
+            mark("falha_rag")
             return {"rota": ""}
         return {"rota": rota.especialidade or "", "rota_consulta": rota.consulta}
 
@@ -201,6 +205,7 @@ def build_graph(
             trechos = await asyncio.wait_for(knowledge.lookup(query, state["rota"]), RAG_STEP_TIMEOUT)
         except Exception:
             logger.exception("Falha na busca da base de conhecimento (%s)", state["rota"])
+            mark("falha_rag")
             return {}  # mantém os trechos anteriores, se houver
         return {"especialidade": state["rota"], "rag_context": trechos, "rag_origem": origem.id if origem else ""}
 
