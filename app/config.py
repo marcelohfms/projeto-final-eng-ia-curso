@@ -25,6 +25,7 @@ class Settings:
     debounce_seconds: float = 1.0
     # Postgres (Supabase, pooler em session mode). Vazio: o app roda com InMemorySaver e sem memória de paciente.
     database_url: str = ""
+    database_open_timeout: float = 10.0  # espera máxima pela primeira conexão no startup
     # Google Calendar (OAuth). Sem client id/secret, o bot roda sem as tools de agendamento.
     google_client_id: str = ""
     google_client_secret: str = ""

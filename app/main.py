@@ -16,6 +16,9 @@ from app.agent.tools.scheduling import build_scheduling_tools
 from app.api import oauth as oauth_routes
 from app.api import webhook as webhook_routes
 from app.config import Settings, build_calendar, get_settings
+from app.db.clinic import PostgresClinicRepository
+from app.db.migrations import apply_migrations
+from app.db.pool import build_checkpointer, open_pool
 from app.integrations.google.calendar import GoogleCalendarClient
 from app.integrations.google.oauth import GoogleOAuth
 from app.whatsapp.client import UazapiClient
@@ -25,12 +28,24 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("app")
 
 
-def _build_inbox(settings: Settings, calendar: GoogleCalendarClient | None, uazapi: UazapiClient) -> Inbox:
+def _build_inbox(
+    settings: Settings,
+    calendar: GoogleCalendarClient | None,
+    uazapi: UazapiClient,
+    *,
+    checkpointer,
+    clinic: PostgresClinicRepository | None,
+    prune,
+) -> Inbox:
     prompt = PromptFile.load(settings.prompt_file)
     logger.info("Prompt %s: modelo=%s effort=%s", prompt.name, prompt.model, prompt.effort)
     model = build_chat_model(model=prompt.model, effort=prompt.effort, max_tokens=prompt.max_tokens)
 
-    tools = build_scheduling_tools(calendar, event_location=settings.calendar_event_location) if calendar else []
+    tools = (
+        build_scheduling_tools(calendar, clinic=clinic, event_location=settings.calendar_event_location)
+        if calendar
+        else []
+    )
     if calendar is None:
         logger.warning("GOOGLE_OAUTH_* não configurado: bot rodando sem tools de agendamento")
     elif not calendar.connected:
@@ -46,10 +61,10 @@ def _build_inbox(settings: Settings, calendar: GoogleCalendarClient | None, uaza
         # As tools só entram quando a agenda estiver conectada (pode acontecer com o app no ar).
         scheduling_available=lambda: calendar is not None and calendar.connected,
         history_limit=settings.history_limit,
-        # InMemorySaver: histórico some ao reiniciar. Trocar por um checkpointer persistente depois.
-        checkpointer=InMemorySaver(),
+        checkpointer=checkpointer,
+        clinic=clinic,
     )
-    return Inbox(graph, uazapi, debounce_seconds=settings.debounce_seconds)
+    return Inbox(graph, uazapi, debounce_seconds=settings.debounce_seconds, prune=prune)
 
 
 def create_app(
@@ -75,26 +90,60 @@ def create_app(
             google_oauth = GoogleOAuth(client_id=current.google_client_id, client_secret=current.google_client_secret)
             owned.append(google_oauth)
 
-        current_inbox = inbox
-        if current_inbox is None:
-            uazapi = UazapiClient(current.uazapi_base_url, current.uazapi_token)
-            owned.append(uazapi)
-            current_inbox = _build_inbox(current, agenda, uazapi)
+        pool = None
+        try:
+            checkpointer, clinic, prune = InMemorySaver(), None, None
+            app.state.database = "disabled"
+            if current.database_url:
+                try:
+                    pool = await open_pool(current.database_url, open_timeout=current.database_open_timeout)
+                    await apply_migrations(pool)
+                    saver = await build_checkpointer(pool)
+                except Exception as exc:
+                    logger.error("Não foi possível conectar ao banco (DATABASE_URL): %s", exc)
+                    raise
+                checkpointer = saver
+                clinic = PostgresClinicRepository(pool)
+                prune = lambda chat_id: saver.aprune([chat_id], strategy="keep_latest")  # noqa: E731
+                app.state.database = "connected"
+                logger.info("Banco conectado: histórico e cadastro no Postgres")
+            else:
+                logger.warning("DATABASE_URL não configurado: histórico em memória e sem cadastro de pacientes")
 
-        app.state.settings = current
-        app.state.calendar = agenda
-        app.state.oauth = google_oauth
-        app.state.inbox = current_inbox
+            current_inbox = inbox
+            if current_inbox is None:
+                uazapi = UazapiClient(current.uazapi_base_url, current.uazapi_token)
+                owned.append(uazapi)
+                current_inbox = _build_inbox(
+                    current, agenda, uazapi, checkpointer=checkpointer, clinic=clinic, prune=prune
+                )
+
+            app.state.settings = current
+            app.state.calendar = agenda
+            app.state.oauth = google_oauth
+            app.state.inbox = current_inbox
+        except BaseException:
+            if pool is not None:
+                await pool.close()
+            for resource in owned:
+                await resource.aclose()
+            raise
         yield
         for resource in owned:
             await resource.aclose()
+        if pool is not None:
+            await pool.close()
 
     app = FastAPI(title="WhatsApp bot (UAZAPI + LangGraph + Claude)", lifespan=lifespan)
 
     @app.get("/health")
     async def health(request: Request) -> dict:
         agenda = request.app.state.calendar
-        return {"status": "ok", "calendar_connected": bool(agenda and agenda.connected)}
+        return {
+            "status": "ok",
+            "calendar_connected": bool(agenda and agenda.connected),
+            "database": request.app.state.database,
+        }
 
     app.include_router(webhook_routes.router)
     app.include_router(oauth_routes.router)

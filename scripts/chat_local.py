@@ -17,6 +17,9 @@ from app.agent.llm import build_chat_model
 from app.agent.prompts import DEFAULT_PROMPT_FILE, PromptFile
 from app.agent.tools.scheduling import build_scheduling_tools
 from app.config import build_calendar, calendar_settings_from_env
+from app.db.clinic import PostgresClinicRepository
+from app.db.migrations import apply_migrations
+from app.db.pool import build_checkpointer, open_pool
 
 
 class TerminalSender:
@@ -25,6 +28,18 @@ class TerminalSender:
 
 
 async def main() -> None:
+    database_url = os.getenv("DATABASE_URL", "")
+    if not database_url:
+        await run_chat(None)
+        return
+    pool = await open_pool(database_url)
+    try:
+        await run_chat(pool)
+    finally:
+        await pool.close()
+
+
+async def run_chat(pool) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("prompt_file", nargs="?", default=os.getenv("PROMPT_FILE") or str(DEFAULT_PROMPT_FILE))
     parser.add_argument("--nome", default="", help="nome do contato, como viria do WhatsApp")
@@ -38,7 +53,20 @@ async def main() -> None:
     settings = calendar_settings_from_env()
     calendar = build_calendar(settings)
     connected = calendar is not None and calendar.connected
-    tools = build_scheduling_tools(calendar, event_location=settings.calendar_event_location) if connected else []
+    checkpointer, clinic, prune = InMemorySaver(), None, None
+    if pool is not None:
+        await apply_migrations(pool)
+        saver = await build_checkpointer(pool)
+        checkpointer, clinic = saver, PostgresClinicRepository(pool)
+        prune = lambda chat_id: saver.aprune([chat_id], strategy="keep_latest")  # noqa: E731
+        print("Banco conectado: histórico e cadastro no Postgres")
+    else:
+        print("DATABASE_URL não configurado: histórico em memória e sem cadastro de pacientes")
+    tools = (
+        build_scheduling_tools(calendar, clinic=clinic, event_location=settings.calendar_event_location)
+        if connected
+        else []
+    )
     print(f"Tools de agendamento: {'ativas' if tools else 'desligadas (agenda Google não conectada)'}")
     graph = build_graph(
         model,
@@ -46,7 +74,8 @@ async def main() -> None:
         prompt=prompt,
         tools=tools,
         history_limit=int(os.getenv("HISTORY_LIMIT", "20")),
-        checkpointer=InMemorySaver(),
+        checkpointer=checkpointer,
+        clinic=clinic,
     )
     config = {"configurable": {"thread_id": args.chat_id}, "recursion_limit": 20}
 
@@ -62,6 +91,8 @@ async def main() -> None:
                 {"chat_id": args.chat_id, "contact_name": args.nome, "messages": [HumanMessage(content=text)], "reply": ""},
                 config,
             )
+            if prune:
+                await prune(args.chat_id)
 
 
 if __name__ == "__main__":
