@@ -1,0 +1,24 @@
+[project]
+name = "whatsapp-bot"
+version = "0.1.0"
+description = "Chatbot de atendimento no WhatsApp (UAZAPI) com LangGraph e Claude Haiku 5.5"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic>=2.14.0",
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
+    "langgraph>=1.0,<2.0",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
