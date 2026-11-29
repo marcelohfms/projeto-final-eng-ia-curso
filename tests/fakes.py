@@ -12,6 +12,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.agent.graph import build_graph
 from app.agent.prompts import PromptFile
 from app.agent.tools.scheduling import CHAT_ID_PROPERTY, build_scheduling_tools
+from app.db.clinic import BookingRecord, PatientDetails
+from app.db.names import first_name, name_key
 from app.integrations.google.calendar import SCOPES
 from app.scheduling.rules import (
     TZ,
@@ -32,7 +34,7 @@ config:
   effort: low
 ---
 {{role "system"}}
-prompt de sistema{{#if contact_name}} para {{contact_name}}{{/if}}
+prompt de sistema{{#if contact_name}} para {{contact_name}}{{/if}}{{#if known_patients}} | pacientes: {{#each known_patients}}{{this}};{{/each}}{{/if}}
 """
 )
 
@@ -50,7 +52,13 @@ def payload(**message_overrides) -> dict:
         "text": "Olá, preciso de ajuda.",
     }
     message.update(message_overrides)
-    return {"EventType": "messages", "owner": "5511999999999", "token": TOKEN, "BaseUrl": "x", "message": message}
+    return {
+        "EventType": "messages",
+        "owner": "5511999999999",
+        "token": TOKEN,
+        "BaseUrl": "x",
+        "message": message,
+    }
 
 
 class FakeModel:
@@ -144,7 +152,9 @@ class FakeCalendar:
 
     async def get_event(self, event_id):
         if event_id not in self.events:
-            raise httpx.HTTPStatusError("404", request=httpx.Request("GET", "x"), response=httpx.Response(404))
+            raise httpx.HTTPStatusError(
+                "404", request=httpx.Request("GET", "x"), response=httpx.Response(404)
+            )
         return self.events[event_id]
 
     async def create_event(self, body, *, send_updates):
@@ -188,7 +198,12 @@ class ScriptedModel:
 REDIRECT = "https://bot.example/oauth/google/callback"
 
 
-GOOD = {"access_token": "a", "refresh_token": "refresh-123", "scope": " ".join(SCOPES), "expires_in": 3600}
+GOOD = {
+    "access_token": "a",
+    "refresh_token": "refresh-123",
+    "scope": " ".join(SCOPES),
+    "expires_in": 3600,
+}
 
 
 def token_endpoint(payload: dict, status: int = 200, seen: list | None = None):
@@ -207,3 +222,67 @@ def make_inbox(model, debounce=0.05):
 
 def msg(i: int, text: str, chat: str = "c@s.whatsapp.net") -> IncomingMessage:
     return IncomingMessage(chat_id=chat, message_id=f"M{i}", text=text, sender_name="")
+
+
+def details(
+    nome: str,
+    *,
+    convenio: str | None = "Vitalis Saúde",
+    email: str | None = "paciente@example.com",
+    ultima_especialidade: str | None = "Dermatologia",
+    ultima_consulta: datetime | None = None,
+) -> PatientDetails:
+    return PatientDetails(nome, convenio, email, ultima_especialidade, ultima_consulta)
+
+
+class FakeClinicRepository:
+    """Repositório da clínica em memória. `patients` é indexado por chat_id."""
+
+    def __init__(
+        self,
+        patients: dict[str, list[PatientDetails]] | None = None,
+        error: Exception | None = None,
+        *,
+        reschedule_result: bool = True,
+        cancellation_result: bool = True,
+    ):
+        self.patients = patients or {}
+        self.error = error
+        self.reschedule_result = reschedule_result
+        self.cancellation_result = cancellation_result
+        self.calls: list[tuple[str, tuple]] = []
+
+    def _record(self, name: str, *args) -> None:
+        self.calls.append((name, args))
+        if self.error:
+            raise self.error
+
+    async def touch_contact(self, chat_id: str, nome_whatsapp: str) -> None:
+        self._record("touch_contact", chat_id, nome_whatsapp)
+
+    async def known_patients(self, chat_id: str) -> list[str]:
+        self._record("known_patients", chat_id)
+        pacientes = self.patients.get(chat_id, [])
+        keys = [name_key(first_name(p.nome)) for p in pacientes]
+        return [p.nome if keys.count(k) > 1 else first_name(p.nome) for p, k in zip(pacientes, keys)]
+
+    async def patient_details(self, chat_id: str, nome: str) -> PatientDetails | None:
+        self._record("patient_details", chat_id, nome)
+        pacientes = self.patients.get(chat_id, [])
+        chave = name_key(nome)
+        exato = next((p for p in pacientes if name_key(p.nome) == chave), None)
+        if exato:
+            return exato
+        candidatos = [p for p in pacientes if name_key(first_name(p.nome)) == chave]
+        return candidatos[0] if len(candidatos) == 1 else None
+
+    async def record_booking(self, booking: BookingRecord) -> None:
+        self._record("record_booking", booking)
+
+    async def record_reschedule(self, evento_id: str, inicio: datetime, fim: datetime) -> bool:
+        self._record("record_reschedule", evento_id, inicio, fim)
+        return self.reschedule_result
+
+    async def record_cancellation(self, evento_id: str) -> bool:
+        self._record("record_cancellation", evento_id)
+        return self.cancellation_result

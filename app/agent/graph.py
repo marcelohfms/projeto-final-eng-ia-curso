@@ -1,9 +1,13 @@
 """Grafo LangGraph do atendimento, com tools de agendamento.
 
-    START -> agent -> (pediu tool?) ── sim ──> tools -> agent
+    START -> load_context -> agent -> (pediu tool?) ── sim ──> tools -> agent
                        │
                        ├─ resposta final ──> send_reply -> END
                        └─ resposta vazia ──> END
+
+O nó `load_context` roda uma vez por turno, antes do `agent`: registra o contato e carrega os
+primeiros nomes dos pacientes que esse número já trouxe. Assim o prompt do sistema fica idêntico
+em todas as chamadas do modelo dentro do turno (loop de tools), o que o thinking exige.
 
 O prompt (modelo, effort e mensagens iniciais) vem de um arquivo .prompt no formato Dotprompt,
 renderizado a cada turno com a data de hoje, o nome do contato e se a agenda está disponível.
@@ -16,6 +20,7 @@ MessagesState. Ao fim de cada turno:
   histórico anterior mudou (a janela deslizante) retorna 400.
 """
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
@@ -28,6 +33,9 @@ from langgraph.prebuilt import ToolNode
 
 from app.agent.llm import to_reply_message
 from app.agent.prompts import PromptFile, today_pt_br
+from app.db.clinic import ClinicRepository
+
+logger = logging.getLogger(__name__)
 
 THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
 
@@ -39,6 +47,7 @@ class MessageSender(Protocol):
 class ChatState(MessagesState):
     chat_id: str
     contact_name: str
+    known_patients: list[str]
     reply: str
 
 
@@ -56,14 +65,20 @@ def window_start(messages: list[AnyMessage], limit: int) -> int:
 
 
 def has_thinking(message: AnyMessage) -> bool:
-    return isinstance(message, AIMessage) and isinstance(message.content, list) and any(
-        isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES for block in message.content
+    return (
+        isinstance(message, AIMessage)
+        and isinstance(message.content, list)
+        and any(
+            isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES for block in message.content
+        )
     )
 
 
 def without_thinking(message: AIMessage) -> AIMessage:
     """Mesma mensagem (mesmo id, mesmas tool calls), sem os blocos de thinking."""
-    content = [b for b in message.content if not (isinstance(b, dict) and b.get("type") in THINKING_BLOCK_TYPES)]
+    content = [
+        b for b in message.content if not (isinstance(b, dict) and b.get("type") in THINKING_BLOCK_TYPES)
+    ]
     return message.model_copy(update={"content": content})
 
 
@@ -76,16 +91,31 @@ def build_graph(
     scheduling_available: Callable[[], bool] | None = None,
     history_limit: int = 20,
     checkpointer: BaseCheckpointSaver | None = None,
+    clinic: ClinicRepository | None = None,
 ):
     """`scheduling_available` diz, a cada turno, se as tools podem ser usadas (ex.: agenda conectada)."""
     model_with_tools = model.bind_tools(list(tools)) if tools else model
     available = scheduling_available or (lambda: True)
+
+    async def load_context(state: ChatState) -> dict:
+        contact_name = state.get("contact_name", "")
+        patients: list[str] = []
+        if clinic is not None:
+            try:
+                await clinic.touch_contact(state["chat_id"], contact_name)
+                patients = await clinic.known_patients(state["chat_id"])
+            except Exception:
+                logger.exception("Falha ao carregar o contexto do contato %s", state["chat_id"])
+                patients = []
+        return {"known_patients": patients, "contact_name": contact_name}
 
     async def agent(state: ChatState) -> dict:
         use_tools = bool(tools) and available()
         variables: dict = {"today": today_pt_br(), "scheduling_enabled": use_tools}
         if state.get("contact_name"):
             variables["contact_name"] = state["contact_name"]
+        if state.get("known_patients"):
+            variables["known_patients"] = state["known_patients"]
         prompt_messages = await prompt.render(variables)
 
         # O histórico já chega podado ao fim de cada turno; não cortamos no meio do turno,
@@ -117,9 +147,11 @@ def build_graph(
 
     builder = (
         StateGraph(ChatState)
+        .add_node("load_context", load_context)
         .add_node("agent", agent)
         .add_node("send_reply", send_reply)
-        .add_edge(START, "agent")
+        .add_edge(START, "load_context")
+        .add_edge("load_context", "agent")
         .add_edge("send_reply", END)
     )
     destinations = ["send_reply", END]

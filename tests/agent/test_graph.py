@@ -1,4 +1,3 @@
-
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -10,9 +9,11 @@ from app.agent.tools.scheduling import CHAT_ID_PROPERTY
 from tests.fakes import (
     SYSTEM,
     FakeCalendar,
+    FakeClinicRepository,
     FakeModel,
     FakeWhatsApp,
     ScriptedModel,
+    details,
     graph_for,
     run,
     simplify,
@@ -53,12 +54,20 @@ async def test_graph_prunes_checkpoint_to_history_limit():
     state = await graph.aget_state({"configurable": {"thread_id": "a"}})
     assert simplify(state.values["messages"]) == [("human", "m3"), ("ai", "r3")]
     # O modelo nunca recebe mais que a janela, e ela sempre começa no usuário.
-    assert simplify(model.calls[2]) == [("system", SYSTEM), ("human", "m2"), ("ai", "r2"), ("human", "m3")]
+    assert simplify(model.calls[2]) == [
+        ("system", SYSTEM),
+        ("human", "m2"),
+        ("ai", "r2"),
+        ("human", "m3"),
+    ]
 
 
 async def test_graph_stores_only_text_without_thinking():
     response = AIMessage(
-        content=[{"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "text", "text": " resposta "}],
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": " resposta "},
+        ],
         response_metadata={"stop_reason": "end_turn"},
     )
     model, wa = FakeModel([response]), FakeWhatsApp()
@@ -99,7 +108,15 @@ PROMPT = PromptFile.from_source(
 async def test_graph_runs_tool_loop_with_injected_chat_id_and_strips_thinking():
     thinking = {"type": "thinking", "thinking": "", "signature": "sig"}
     tool_call = AIMessage(
-        content=[thinking, {"type": "tool_use", "id": "call1", "name": "agendar_consulta", "input": {}}],
+        content=[
+            thinking,
+            {
+                "type": "tool_use",
+                "id": "call1",
+                "name": "agendar_consulta",
+                "input": {},
+            },
+        ],
         tool_calls=[
             {
                 "name": "agendar_consulta",
@@ -116,12 +133,23 @@ async def test_graph_runs_tool_loop_with_injected_chat_id_and_strips_thinking():
     )
     final = AIMessage(content=[thinking, {"type": "text", "text": "Prontinho, agendado!"}],
                       response_metadata={"stop_reason": "end_turn"})  # fmt: skip
-    model, calendar, sender = ScriptedModel([tool_call, final]), FakeCalendar(), FakeWhatsApp()
+    model, calendar, sender = (
+        ScriptedModel([tool_call, final]),
+        FakeCalendar(),
+        FakeWhatsApp(),
+    )
     graph = build_graph(
-        model, sender, prompt=PROMPT, tools=list(tools_for(calendar).values()), checkpointer=InMemorySaver()
+        model,
+        sender,
+        prompt=PROMPT,
+        tools=list(tools_for(calendar).values()),
+        checkpointer=InMemorySaver(),
     )
     config = {"configurable": {"thread_id": "c1"}}
-    await graph.ainvoke({"chat_id": "c1", "messages": [HumanMessage("quero marcar")], "reply": ""}, config)
+    await graph.ainvoke(
+        {"chat_id": "c1", "messages": [HumanMessage("quero marcar")], "reply": ""},
+        config,
+    )
 
     assert model.bound_tools and "buscar_horarios" in model.bound_tools
     assert model.calls[0][0].content == "agenda=true"
@@ -152,7 +180,8 @@ async def test_graph_tool_error_goes_back_to_model():
     graph = build_graph(model, sender, prompt=PROMPT, tools=list(tools_for(BrokenCalendar()).values()),
                         checkpointer=InMemorySaver())  # fmt: skip
     await graph.ainvoke(
-        {"chat_id": "c1", "messages": [HumanMessage("horários?")], "reply": ""}, {"configurable": {"thread_id": "c1"}}
+        {"chat_id": "c1", "messages": [HumanMessage("horários?")], "reply": ""},
+        {"configurable": {"thread_id": "c1"}},
     )
     tool_result = model.calls[1][-1]
     assert isinstance(tool_result, ToolMessage) and "Google fora do ar" in tool_result.content
@@ -179,3 +208,41 @@ async def test_graph_hides_tools_while_calendar_disconnected():
     connected["value"] = True
     await graph.ainvoke({"chat_id": "c1", "messages": [HumanMessage("oi")], "reply": ""}, cfg)
     assert model.calls[1][0].content == "agenda=true"
+
+
+def _tool_turn_model() -> ScriptedModel:
+    call = AIMessage(content="", tool_calls=[{"name": "buscar_horarios", "id": "t1", "args": {}}])
+    final = AIMessage(content="Pronto!", response_metadata={"stop_reason": "end_turn"})
+    return ScriptedModel([call, final])
+
+
+async def test_known_patients_go_to_system_prompt_once_per_turn():
+    clinic = FakeClinicRepository({"a": [details("Ana Souza"), details("Júlia Mendes")]})
+    model, wa = _tool_turn_model(), FakeWhatsApp()
+    graph = graph_for(model, wa, clinic=clinic, tools=list(tools_for(FakeCalendar()).values()))
+
+    await run(graph, "a", "oi")
+
+    assert len(model.calls) == 2
+    assert [c[0].content for c in model.calls] == [f"{SYSTEM} | pacientes: Ana;Júlia;"] * 2
+    assert [c for c in clinic.calls if c[0] == "known_patients"] == [("known_patients", ("a",))]
+    assert clinic.calls[0] == ("touch_contact", ("a", ""))
+
+
+async def test_prompt_never_contains_patient_details():
+    clinic = FakeClinicRepository({"a": [details("Ana Souza")]})
+    model = FakeModel(["ok"])
+    await run(graph_for(model, FakeWhatsApp(), clinic=clinic), "a", "oi")
+
+    system = model.calls[0][0].content
+    for secret in ("Vitalis", "paciente@example.com", "Dermatologia"):
+        assert secret not in system
+
+
+async def test_repository_failure_does_not_break_turn():
+    clinic = FakeClinicRepository(error=RuntimeError("db fora"))
+    model, wa = FakeModel(["ok"]), FakeWhatsApp()
+    await run(graph_for(model, wa, clinic=clinic), "a", "oi")
+
+    assert model.calls[0][0].content == SYSTEM
+    assert wa.sent == [("a", "ok")]
