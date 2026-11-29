@@ -11,8 +11,9 @@ import logging
 from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage
 
+from app.observability import ERROR_TAG, mark, trace_turn
 from app.whatsapp.payload import IncomingMessage
 
 logger = logging.getLogger(__name__)
@@ -88,25 +89,33 @@ class Inbox:
             await self._prune_checkpoints(chat_id)
 
     async def _run_turn(self, chat_id: str, text: str, contact_name: str) -> None:
-        try:
-            result = await self._graph.ainvoke(
-                {
-                    "chat_id": chat_id,
-                    "contact_name": contact_name,
-                    "messages": [HumanMessage(content=text)],
-                    "reply": "",
-                },
-                # recursion_limit: teto de passos do grafo por turno (cada ida às tools gasta 2; contexto e RAG, até 3).
-                {"configurable": {"thread_id": chat_id}, "recursion_limit": 25},
-            )
-        except Exception:
-            logger.exception("Falha ao processar mensagem de %s", chat_id)
-            await self._send_error_fallback(chat_id)
-            return
+        # Um trace por turno no Langfuse (no-op sem LANGFUSE_*), agrupado por conversa (session_id = chat_id).
+        with trace_turn(chat_id, text, contact_name=contact_name) as turn:
+            try:
+                result = await self._graph.ainvoke(
+                    {
+                        "chat_id": chat_id,
+                        "contact_name": contact_name,
+                        "messages": [HumanMessage(content=text)],
+                        "reply": "",
+                    },
+                    # recursion_limit: teto de passos do grafo por turno (cada ida às tools gasta 2; contexto e RAG, até 3).
+                    {"configurable": {"thread_id": chat_id}, "recursion_limit": 25, "callbacks": turn.callbacks},
+                )
+            except Exception:
+                logger.exception("Falha ao processar mensagem de %s", chat_id)
+                mark(ERROR_TAG)
+                turn.output = ERROR_FALLBACK
+                await self._send_error_fallback(chat_id)
+                return
 
-        if not result.get("reply"):
-            # Nada foi enviado, então o "digitando…" não seria cancelado sozinho.
-            await self._set_presence(chat_id, "paused")
+            if _tool_failed_this_turn(result.get("messages", [])):
+                mark("erro_tool")
+            turn.output = result.get("reply") or None
+            if not result.get("reply"):
+                mark("sem_resposta")
+                # Nada foi enviado, então o "digitando…" não seria cancelado sozinho.
+                await self._set_presence(chat_id, "paused")
 
     async def _prune_checkpoints(self, chat_id: str) -> None:
         if self._prune is None:
@@ -127,3 +136,9 @@ class Inbox:
             await self._whatsapp.send_text(chat_id, ERROR_FALLBACK)
         except Exception:
             logger.exception("Falha ao enviar mensagem de erro ao usuário")
+
+
+def _tool_failed_this_turn(messages: list[AnyMessage]) -> bool:
+    """Alguma tool deste turno (depois da última mensagem do usuário) terminou em erro?"""
+    last_human = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1)
+    return any(isinstance(m, ToolMessage) and m.status == "error" for m in messages[last_human + 1 :])

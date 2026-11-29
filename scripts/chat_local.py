@@ -20,6 +20,9 @@ from app.config import build_calendar, calendar_settings_from_env
 from app.db.clinic import PostgresClinicRepository
 from app.db.migrations import apply_migrations
 from app.db.pool import build_checkpointer, open_pool
+from app.observability import enabled as langfuse_enabled
+from app.observability import flush as langfuse_flush
+from app.observability import trace_turn
 from app.rag.factory import build_knowledge_base
 
 
@@ -83,7 +86,7 @@ async def run_chat(pool) -> None:
         clinic=clinic,
         knowledge=knowledge,
     )
-    config = {"configurable": {"thread_id": args.chat_id}, "recursion_limit": 25}
+    print(f"Langfuse: {'ligado (cada turno vira um trace)' if langfuse_enabled() else 'desligado (precisa de LANGFUSE_*)'}")
 
     print("Digite sua mensagem (Ctrl+C para sair).")
     while True:
@@ -93,12 +96,15 @@ async def run_chat(pool) -> None:
             print()
             break
         if text:
-            await graph.ainvoke(
-                {"chat_id": args.chat_id, "contact_name": args.nome, "messages": [HumanMessage(content=text)], "reply": ""},
-                config,
-            )
+            with trace_turn(args.chat_id, text, contact_name=args.nome) as turn:
+                result = await graph.ainvoke(
+                    {"chat_id": args.chat_id, "contact_name": args.nome, "messages": [HumanMessage(content=text)], "reply": ""},
+                    {"configurable": {"thread_id": args.chat_id}, "recursion_limit": 25, "callbacks": turn.callbacks},
+                )
+                turn.output = result.get("reply") or None
             if prune:
                 await prune(args.chat_id)
+    langfuse_flush()
 
 
 if __name__ == "__main__":

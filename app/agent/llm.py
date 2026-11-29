@@ -5,6 +5,8 @@ import logging
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage
 
+from app.observability import mark
+
 logger = logging.getLogger(__name__)
 
 REFUSAL_FALLBACK = (
@@ -46,7 +48,9 @@ def to_reply_message(response: AIMessage) -> AIMessage:
     stop_reason = response.response_metadata.get("stop_reason")
     if stop_reason == "refusal":
         logger.warning("Claude recusou a mensagem (stop_details=%s)", response.response_metadata.get("stop_details"))
+        mark("recusa")
         return AIMessage(content=REFUSAL_FALLBACK)
     if stop_reason == "max_tokens":
         logger.warning("Resposta cortada por max_tokens")
+        mark("max_tokens")
     return AIMessage(content=response.text.strip())

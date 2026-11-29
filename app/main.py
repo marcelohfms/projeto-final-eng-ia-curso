@@ -4,12 +4,14 @@ Rodar: uv run uvicorn app.main:app --reload --port 8000
 """
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from langgraph.checkpoint.memory import InMemorySaver
 from psycopg_pool import AsyncConnectionPool
 
+from app import observability
 from app.agent.graph import build_graph
 from app.agent.llm import build_chat_model
 from app.agent.prompts import PromptFile
@@ -94,6 +96,10 @@ def create_app(
     async def lifespan(app: FastAPI):
         current = settings or get_settings()
         owned: list = []  # recursos criados aqui e fechados no desligamento
+        if observability.enabled():
+            logger.info("Langfuse ligado: traces em %s", os.getenv("LANGFUSE_BASE_URL") or os.getenv("LANGFUSE_HOST"))
+        else:
+            logger.warning("LANGFUSE_* não configurado: rodando sem observabilidade")
 
         agenda = calendar
         if agenda is None and current.google_configured:
@@ -145,6 +151,7 @@ def create_app(
                 await resource.aclose()
             raise
         yield
+        observability.flush()
         for resource in owned:
             await resource.aclose()
         if pool is not None:
