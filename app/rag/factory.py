@@ -13,7 +13,7 @@ TOP_DOCUMENTS = 4
 
 
 def build_embeddings(api_key: str) -> OpenAIEmbeddings:
-    return OpenAIEmbeddings(model=EMBEDDING_MODEL, api_key=api_key)
+    return OpenAIEmbeddings(model=EMBEDDING_MODEL, api_key=api_key, timeout=10, max_retries=1)
 
 
 def build_knowledge_base(pool: AsyncConnectionPool, *, openai_api_key: str, model: str) -> KnowledgeBase:

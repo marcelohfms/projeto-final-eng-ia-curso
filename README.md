@@ -108,7 +108,7 @@ Perguntas sobre uma especialidade (o que ela atende, exames, procedimentos, prep
    - fusão com **RRF** (k=60) → 10 candidatos.
 3. **Reranking:** o Claude Haiku ordena os 10 candidatos pela utilidade para a pergunta; os **4 melhores** entram no prompt do sistema. Se o reranking falhar, vale a ordem do RRF.
 
-A busca roda uma vez por turno, antes do `agent`, e o contexto vale só para aquele turno. Sem `DATABASE_URL` ou sem `OPENAI_API_KEY`, o RAG fica desligado e o grafo pula esses nós.
+A busca roda uma vez por turno, antes do `agent`, com a pergunta reescrita pelo roteador para ser autossuficiente ("e quanto custa?" vira "quanto custa a biópsia de pele?"). Os trechos ficam no prompt nos turnos seguintes, até uma nova pergunta de especialidade trazer outros ou até a mensagem que os trouxe sair da janela do histórico; assim o modelo não perde a base das respostas que já deu. Roteamento e busca têm teto de tempo: se travarem, o turno segue sem RAG. Sem `DATABASE_URL` ou sem `OPENAI_API_KEY`, o RAG fica desligado e o grafo pula esses nós.
 
 Os documentos ficam em `docs/rag/<especialidade>/*.md` (cabeçalho com `titulo` e `especialidade`; cada seção `## ` vira um trecho). Para recarregar a base:
 
@@ -116,6 +116,17 @@ Os documentos ficam em `docs/rag/<especialidade>/*.md` (cabeçalho com `titulo` 
 uv run python -m scripts.ingest_documents --dry-run   # só confere a divisão em trechos
 uv run python -m scripts.ingest_documents             # backup em backups/ e substitui toda a tabela
 ```
+
+## Avaliação do retriever (`evals/`)
+
+Para cada trecho da base, o Haiku gera uma pergunta de paciente que aquele trecho responde (`evals/dados/perguntas.jsonl`). A avaliação faz essas perguntas ao pipeline e mede em que posição o trecho de origem volta em cada etapa: busca semântica, palavras-chave, RRF, RRF + rerank e o fluxo completo com o roteador.
+
+```bash
+uv run python -m evals.gerar_perguntas          # gera as perguntas que faltam (retoma de onde parou)
+uv run python -m evals.avaliar_retriever        # métricas em evals/resultados/ (último resumo: ultimo.md)
+```
+
+Métricas: hit@k (fração em que o trecho certo está entre os k primeiros), MRR (média de 1/posição) e acurácia do roteador. Usa a API da OpenAI (embeddings) e do Claude (roteador e rerank); a avaliação completa leva cerca de 2 minutos.
 
 ## Estrutura
 
@@ -147,6 +158,7 @@ app/
 db/migrations/               # SQL das tabelas (clinica, documents) e das views de relatório
 docs/rag/                    # documentos da base de conhecimento, por especialidade
 docs/grafo.png               # desenho do grafo
+evals/                       # avaliação do retriever: perguntas sintéticas, métricas e resultados
 prompts/                     # clinica.prompt (padrão, clínica fictícia) e atendimento.prompt
 scripts/                     # chat_local, configure_webhook, google_auth, ingest_documents, draw_graph
 tests/                       # espelha app/; fakes compartilhados em tests/fakes.py

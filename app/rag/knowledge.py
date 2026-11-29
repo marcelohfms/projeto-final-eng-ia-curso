@@ -5,11 +5,12 @@ from typing import Protocol
 
 from langchain_core.messages import AnyMessage
 
+from app.rag.llm_steps import Rota
 from app.rag.retriever import Chunk
 
 
 class Router(Protocol):
-    async def route(self, messages: Sequence[AnyMessage]) -> str | None: ...
+    async def route(self, messages: Sequence[AnyMessage]) -> Rota: ...
 
 
 class Searcher(Protocol):
@@ -26,7 +27,7 @@ class KnowledgeBase:
         self._searcher = searcher
         self._reranker = reranker
 
-    async def route(self, messages: Sequence[AnyMessage]) -> str | None:
+    async def route(self, messages: Sequence[AnyMessage]) -> Rota:
         return await self._router.route(messages)
 
     async def lookup(self, query: str, especialidade: str) -> list[dict]:

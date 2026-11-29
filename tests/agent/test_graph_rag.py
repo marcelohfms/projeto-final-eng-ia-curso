@@ -61,6 +61,35 @@ async def test_routing_or_search_failure_does_not_break_the_turn():
     assert wa.sent == [("a", "Oi!")] and model.calls[0][0].content == SYSTEM
 
 
+async def test_search_uses_the_rewritten_standalone_query():
+    knowledge = FakeKnowledge("dermatologia", TRECHOS, consulta="Quanto custa a biópsia de pele?")
+    graph = graph_for(FakeModel(["R$ 380"]), FakeWhatsApp(), knowledge=knowledge)
+    await run(graph, "a", "e quanto custa?")
+    assert knowledge.lookups == [("Quanto custa a biópsia de pele?", "dermatologia")]
+
+
+async def test_search_failure_keeps_previous_context():
+    knowledge = FakeKnowledge("dermatologia", TRECHOS)
+    model = FakeModel(["a", "b"])
+    graph = graph_for(model, FakeWhatsApp(), knowledge=knowledge)
+    await run(graph, "a", "biópsia?")
+    knowledge.lookup_error = RuntimeError("openai fora")
+    await run(graph, "a", "e a crioterapia?")
+    assert "rag Dermatologia" in model.calls[1][0].content
+
+
+async def test_context_expires_when_its_question_leaves_the_history_window():
+    knowledge = FakeKnowledge("dermatologia", TRECHOS)
+    model = FakeModel(["r1", "r2", "r3"])
+    graph = graph_for(model, FakeWhatsApp(), knowledge=knowledge, history_limit=2)
+    await run(graph, "a", "biópsia?")
+    knowledge.especialidade = None
+    await run(graph, "a", "obrigado")  # janela de 2: a pergunta da biópsia sai ao fim deste turno
+    assert "rag" in model.calls[1][0].content
+    await run(graph, "a", "tchau")
+    assert model.calls[2][0].content == SYSTEM
+
+
 async def test_graph_without_knowledge_has_no_rag_nodes():
     graph = graph_for(FakeModel(), FakeWhatsApp())
     assert "rotear_especialidade" not in graph.get_graph().nodes

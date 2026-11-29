@@ -28,6 +28,7 @@ MessagesState. Ao fim de cada turno:
   histórico anterior mudou (a janela deslizante) retorna 400.
 """
 
+import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from typing import Protocol
@@ -48,6 +49,7 @@ from app.rag.specialties import ESPECIALIDADES
 logger = logging.getLogger(__name__)
 
 THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
+RAG_STEP_TIMEOUT = 25.0  # teto (s) para rotear e para buscar; estourou, o turno segue sem RAG
 INTERRUPTED_TURN_NOTE = "[Registro interno: este turno foi interrompido e nenhuma resposta foi enviada ao paciente."
 
 
@@ -60,8 +62,10 @@ class ChatState(MessagesState):
     contact_name: str
     known_patients: list[str]
     rota: str  # especialidade da pergunta DESTE turno, ou "" (decide se há busca)
+    rota_consulta: str  # pergunta autossuficiente usada na busca (resolve "e quanto custa?")
     especialidade: str  # especialidade dos trechos em `rag_context`
     rag_context: list[dict]  # trechos da base de conhecimento (ficam até a próxima busca)
+    rag_origem: str  # id da mensagem do paciente que gerou a busca; saiu da janela, o contexto sai junto
     reply: str
 
 
@@ -166,32 +170,39 @@ def build_graph(
         repairs = repair_previous_turn(state["messages"])
         if any(isinstance(m, AIMessage) and m.text.startswith(INTERRUPTED_TURN_NOTE) for m in repairs):
             logger.warning("Turno anterior incompleto convertido em registro em %s", state["chat_id"])
-        return {
+        update = {
             "known_patients": patients,
             "contact_name": contact_name,
             "messages": repairs,
             "rota": "",
+            "rota_consulta": "",
         }
+        origem = state.get("rag_origem")
+        if origem and not any(m.id == origem for m in state["messages"]):
+            # A pergunta que trouxe os trechos já saiu do histórico: não faz sentido mantê-los no prompt.
+            update.update({"rag_context": [], "especialidade": "", "rag_origem": ""})
+        return update
 
     async def rotear_especialidade(state: ChatState) -> dict:
         try:
-            especialidade = await knowledge.route(state["messages"])
+            rota = await asyncio.wait_for(knowledge.route(state["messages"]), RAG_STEP_TIMEOUT)
         except Exception:
             logger.exception("Falha ao rotear a pergunta de %s", state["chat_id"])
-            especialidade = None
-        return {"rota": especialidade or ""}
+            return {"rota": ""}
+        return {"rota": rota.especialidade or "", "rota_consulta": rota.consulta}
 
     def depois_do_roteamento(state: ChatState) -> str:
         return "buscar_documentos" if state.get("rota") else "agent"
 
     async def buscar_documentos(state: ChatState) -> dict:
-        query = next((m.text for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), "")
+        origem = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
+        query = state.get("rota_consulta") or (origem.text if origem else "")
         try:
-            trechos = await knowledge.lookup(query, state["rota"])
+            trechos = await asyncio.wait_for(knowledge.lookup(query, state["rota"]), RAG_STEP_TIMEOUT)
         except Exception:
             logger.exception("Falha na busca da base de conhecimento (%s)", state["rota"])
             return {}  # mantém os trechos anteriores, se houver
-        return {"especialidade": state["rota"], "rag_context": trechos}
+        return {"especialidade": state["rota"], "rag_context": trechos, "rag_origem": origem.id if origem else ""}
 
     async def agent(state: ChatState) -> dict:
         use_tools = bool(tools) and available()

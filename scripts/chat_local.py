@@ -83,7 +83,7 @@ async def run_chat(pool) -> None:
         clinic=clinic,
         knowledge=knowledge,
     )
-    config = {"configurable": {"thread_id": args.chat_id}, "recursion_limit": 20}
+    config = {"configurable": {"thread_id": args.chat_id}, "recursion_limit": 25}
 
     print("Digite sua mensagem (Ctrl+C para sair).")
     while True:
