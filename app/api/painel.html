@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clínica Aurora · Painel de gestão</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+    --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600; --series-5: #ee7fac;
+    --good-text: #006c10; --bad-text: #b3261e;
+    --seq: #cce3fd,#b6d5f8,#9dc8f7,#84b9f3,#6aabf1,#519ced,#338ced,#257de0,#2370cd,#1b64be,#1757ac,#0f4a96,#0e3d7e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+      --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+      --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b;
+      --good-text: #53c556; --bad-text: #f28b82;
+      --seq: #0e3d7e,#0f4a96,#1757ac,#1b64be,#2370cd,#257de0,#338ced,#519ced,#6aabf1,#84b9f3,#9dc8f7,#b6d5f8,#cce3fd;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b;
+    --good-text: #53c556; --bad-text: #f28b82;
+    --seq: #0e3d7e,#0f4a96,#1757ac,#1b64be,#2370cd,#257de0,#338ced,#519ced,#6aabf1,#84b9f3,#9dc8f7,#b6d5f8,#cce3fd;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text-primary);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header, main { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px; padding-top: 32px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0; }
+  .sub { color: var(--text-secondary); font-size: 13px; }
+  .controls { display: flex; gap: 12px; align-items: center; font-size: 13px; color: var(--text-secondary); }
+  button { font: inherit; color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--border);
+           border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  h2 { font-size: 13px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; color: var(--text-secondary);
+       margin: 36px 0 12px; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px 14px; min-width: 0; }
+  .card h3 { font-size: 15px; font-weight: 600; margin: 0; }
+  .card .desc { color: var(--text-secondary); font-size: 13px; margin: 2px 0 12px; }
+  .tiles { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+  .tile.hero { grid-column: span 2; }
+  @media (max-width: 340px) { .tile.hero { grid-column: auto; } }
+  .tile .label { color: var(--text-secondary); font-size: 13px; }
+  .tile .value { font-size: 30px; font-weight: 600; margin-top: 4px; }
+  .tile.hero .value { font-size: 52px; line-height: 1.1; }
+  .tile .note { color: var(--text-secondary); font-size: 12px; margin-top: 4px; }
+  .delta-up { color: var(--good-text); } .delta-down { color: var(--bad-text); }
+  .meter { height: 8px; border-radius: 4px; background: var(--grid); margin-top: 12px; overflow: hidden; }
+  .meter > span { display: block; height: 100%; border-radius: 4px; background: var(--series-1); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--text-secondary); margin-bottom: 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .legend i.line { height: 2px; width: 14px; border-radius: 1px; vertical-align: 3px; }
+  .chart { width: 100%; }
+  .chart svg { display: block; width: 100%; overflow: visible; }
+  .chart text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart .val { fill: var(--text-primary); font-size: 11px; }
+  .mark { cursor: default; outline: none; }
+  .mark:hover, .mark:focus-visible { filter: brightness(1.12); }
+  .mark:focus-visible { stroke: var(--text-primary); stroke-width: 1.5; }
+  .empty { color: var(--text-secondary); font-size: 13px; padding: 24px 0; }
+  details { margin-top: 10px; font-size: 13px; }
+  summary { cursor: pointer; color: var(--text-secondary); }
+  table { border-collapse: collapse; margin-top: 8px; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-secondary); font-weight: 500; }
+  .scroll { overflow-x: auto; }
+  #tip { position: fixed; pointer-events: none; z-index: 10; background: var(--surface-1); color: var(--text-primary);
+         border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; min-width: 120px;
+         box-shadow: 0 4px 16px rgba(0,0,0,.12); display: none; }
+  #tip .t { color: var(--text-secondary); margin-bottom: 4px; }
+  #tip .r { display: flex; align-items: center; gap: 8px; }
+  #tip .r b { font-weight: 600; } #tip .r span { color: var(--text-secondary); }
+  #tip .k { width: 12px; height: 2px; border-radius: 1px; flex: none; }
+  .scale { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); margin-top: 8px; }
+  .scale .bar { height: 8px; width: 160px; border-radius: 4px; }
+  footer { max-width: 1180px; margin: 40px auto; padding: 0 20px; color: var(--text-secondary); font-size: 12px; }
+  .stale { opacity: .55; transition: opacity .2s; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Clínica Aurora · Painel de gestão</h1>
+    <div class="sub" id="periodo">Carregando…</div>
+  </div>
+  <div class="controls">
+    <span id="gerado"></span>
+    <button type="button" id="tema" aria-label="Alternar tema claro ou escuro">Tema</button>
+  </div>
+</header>
+
+<main id="conteudo">
+  <h2>Visão geral</h2>
+  <section class="tiles" id="tiles"></section>
+
+  <h2>Agenda</h2>
+  <section class="grid">
+    <article class="card">
+      <h3>Ocupação por dia da semana e horário</h3>
+      <p class="desc" id="desc-calor"></p>
+      <div class="chart" id="calor"></div>
+      <div class="scale"><span>0%</span><span class="bar" id="escala"></span><span>100%</span></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-calor"></div></details>
+    </article>
+    <article class="card">
+      <h3>Consultas nos próximos dias úteis</h3>
+      <p class="desc" id="desc-proximos"></p>
+      <div class="chart" id="proximos"></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-proximos"></div></details>
+    </article>
+  </section>
+
+  <h2>Demanda</h2>
+  <section class="grid">
+    <article class="card">
+      <h3>Consultas por especialidade</h3>
+      <p class="desc" id="desc-esp"></p>
+      <div class="legend" id="leg-esp"></div>
+      <div class="chart" id="especialidades"></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-esp"></div></details>
+    </article>
+    <article class="card">
+      <h3>Primeira consulta e retorno</h3>
+      <p class="desc" id="desc-tipo"></p>
+      <div class="legend" id="leg-tipo"></div>
+      <div class="chart" id="tipos"></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-tipo"></div></details>
+    </article>
+    <article class="card">
+      <h3>Convênios por mês</h3>
+      <p class="desc">Consultas mantidas nos últimos 6 meses, por convênio ou particular.</p>
+      <div class="legend" id="leg-conv"></div>
+      <div class="chart" id="convenios"></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-conv"></div></details>
+    </article>
+  </section>
+
+  <h2>Atendimento do bot</h2>
+  <section class="grid">
+    <article class="card">
+      <h3>Marcações, remarcações e cancelamentos</h3>
+      <p class="desc">Por dia em que o pedido chegou pelo WhatsApp, nos últimos 30 dias.</p>
+      <div class="legend" id="leg-mov"></div>
+      <div class="chart" id="movimentacoes"></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-mov"></div></details>
+    </article>
+    <article class="card">
+      <h3>Do contato à consulta</h3>
+      <p class="desc">Contatos que conversaram nos últimos 30 dias.</p>
+      <div class="chart" id="funil"></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-funil"></div></details>
+    </article>
+    <article class="card">
+      <h3>Antecedência da marcação</h3>
+      <p class="desc">Quanto tempo antes da consulta o paciente marcou (marcações dos últimos 30 dias).</p>
+      <div class="chart" id="antecedencia"></div>
+      <details><summary>Ver tabela</summary><div class="scroll" id="tab-ant"></div></details>
+    </article>
+  </section>
+</main>
+<footer>Clínica fictícia, criada para o projeto do curso. Números agregados, sem dados pessoais. Atualiza a cada 5 minutos.</footer>
+<div id="tip" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+  const NS = "http://www.w3.org/2000/svg";
+  const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const pct = new Intl.NumberFormat("pt-BR", { style: "percent", maximumFractionDigits: 0 });
+  const num = new Intl.NumberFormat("pt-BR");
+  const WEEK = ["", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+  const MONTHS = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+  const fmtPct = (v) => (v === null || v === undefined ? "—" : pct.format(v));
+  const parseDay = (iso) => { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); };
+  const dayLabel = (iso) => { const d = parseDay(iso); return `${WEEK[d.getDay() || 7]} ${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}`; };
+  const shortDay = (iso) => { const d = parseDay(iso); return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}`; };
+  const monthLabel = (iso) => { const d = parseDay(iso); return `${MONTHS[d.getMonth()]}/${String(d.getFullYear()).slice(2)}`; };
+
+  function el(tag, attrs = {}, text) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function s(tag, attrs = {}, parent) {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+  function svgText(parent, x, y, text, attrs = {}) {
+    const t = s("text", { x, y, ...attrs }, parent);
+    t.textContent = text;
+    return t;
+  }
+  // Barra com ponta arredondada de 4px e base reta (vertical cresce para cima; horizontal para a direita).
+  function barPath(x, y, w, h, dir) {
+    if (w <= 0 || h <= 0) return "";
+    const r = Math.min(4, dir === "v" ? w / 2 : h / 2, dir === "v" ? h : w);
+    if (dir === "v") return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+    return `M${x},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h - r}Q${x + w},${y + h} ${x + w - r},${y + h}H${x}Z`;
+  }
+  // Escala com passos inteiros e redondos (0, 3, 6, 9 / 0, 50, 100…), no máximo ~5 linhas de grade.
+  function scale(maxValue) {
+    const v = Math.max(1, maxValue);
+    const raw = v / 4;
+    const p = 10 ** Math.floor(Math.log10(raw));
+    let step = [1, 2, 2.5, 5, 10].map((k) => k * p).find((k) => k >= raw);
+    if (step < 1) step = 1;
+    if (!Number.isInteger(step) && step < 10) step = Math.ceil(step);
+    const top = Math.ceil(v / step) * step;
+    return { top, ticks: Array.from({ length: top / step + 1 }, (_, i) => i * step) };
+  }
+
+  // ---- tooltip -------------------------------------------------------------
+  const tip = document.getElementById("tip");
+  function showTip(evt, title, rows) {
+    tip.replaceChildren(el("div", { class: "t" }, title));
+    for (const r of rows) {
+      const row = el("div", { class: "r" });
+      if (r.color) { const k = el("i", { class: "k" }); k.style.background = r.color; row.appendChild(k); }
+      row.append(el("b", {}, r.value), el("span", {}, r.label));
+      tip.appendChild(row);
+    }
+    tip.style.display = "block";
+    let x, y;
+    if (evt.clientX !== undefined && evt.type.startsWith("pointer")) { x = evt.clientX; y = evt.clientY; }
+    else { const b = evt.target.getBoundingClientRect(); x = b.left + b.width / 2; y = b.top; }
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.min(window.innerWidth - w - 8, Math.max(8, x + 12)) + "px";
+    tip.style.top = Math.max(8, y - h - 12) + "px";
+  }
+  const hideTip = () => { tip.style.display = "none"; };
+  function hover(node, title, rows) {
+    node.classList.add("mark");
+    node.setAttribute("tabindex", "0");
+    node.setAttribute("aria-label", `${title}: ${rows.map((r) => `${r.label} ${r.value}`).join(", ")}`);
+    const show = (e) => showTip(e, title, rows);
+    node.addEventListener("pointermove", show);
+    node.addEventListener("focus", show);
+    node.addEventListener("pointerleave", hideTip);
+    node.addEventListener("blur", hideTip);
+  }
+
+  // ---- tabela e legenda ----------------------------------------------------
+  function table(target, head, rows) {
+    const t = el("table");
+    const tr = el("tr");
+    head.forEach((h) => tr.appendChild(el("th", {}, h)));
+    t.appendChild(el("thead")).appendChild(tr);
+    const body = t.appendChild(el("tbody"));
+    rows.forEach((r) => { const row = el("tr"); r.forEach((c) => row.appendChild(el("td", {}, String(c)))); body.appendChild(row); });
+    document.getElementById(target).replaceChildren(t);
+  }
+  function legend(target, items, line = false) {
+    const box = document.getElementById(target);
+    box.replaceChildren(...items.map(([label, color]) => {
+      const span = el("span"); const i = el("i", { class: line ? "line" : "" }); i.style.background = color;
+      span.append(i, document.createTextNode(label)); return span;
+    }));
+  }
+  function empty(target, text = "Sem dados no período.") {
+    document.getElementById(target).replaceChildren(el("div", { class: "empty" }, text));
+  }
+
+  // ---- gráficos ------------------------------------------------------------
+  // Colunas (empilhadas ou simples). series: [{key, label, color}]
+  function columns(target, data, { label, series, height = 220, max, valueFmt = (v) => num.format(v), title }) {
+    const box = document.getElementById(target);
+    const width = Math.max(280, box.clientWidth);
+    const m = { t: 16, r: 8, b: 28, l: 32 };
+    const iw = width - m.l - m.r, ih = height - m.t - m.b;
+    const totals = data.map((d) => series.reduce((a, sr) => a + (d[sr.key] || 0), 0));
+    const { top, ticks } = scale(max ?? Math.max(1, ...totals));
+    const svg = s("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", "aria-label": title });
+    for (const t of ticks) {
+      const y = m.t + ih - (t / top) * ih;
+      s("line", { x1: m.l, x2: width - m.r, y1: y, y2: y, stroke: t === 0 ? css("--axis") : css("--grid"), "stroke-width": 1 }, svg);
+      svgText(svg, m.l - 6, y + 4, num.format(t), { "text-anchor": "end" });
+    }
+    const band = iw / data.length;
+    const bw = Math.min(24, band * 0.6);
+    const every = Math.ceil(data.length / Math.max(1, Math.floor(iw / 68)));
+    data.forEach((d, i) => {
+      const x = m.l + band * i + (band - bw) / 2;
+      let acc = 0;
+      const visible = series.filter((sr) => (d[sr.key] || 0) > 0);
+      series.forEach((sr) => {
+        const v = d[sr.key] || 0;
+        if (!v) return;
+        const h = (v / top) * ih;
+        const y = m.t + ih - ((acc + v) / top) * ih;
+        const isTop = sr === visible[visible.length - 1];
+        const gap = acc > 0 ? 2 : 0;
+        const p = isTop ? barPath(x, y, bw, h - gap, "v") : `M${x},${y}h${bw}v${h - gap}h${-bw}Z`;
+        const node = s("path", { d: p, fill: sr.color }, svg);
+        hover(node, label(d), series.map((x2) => ({ label: x2.label, value: valueFmt(d[x2.key] || 0), color: x2.color })));
+        acc += v;
+      });
+      if (series.length === 1 && totals[i] > 0) {
+        svgText(svg, x + bw / 2, m.t + ih - (totals[i] / top) * ih - 4, valueFmt(totals[i]), { "text-anchor": "middle", class: "val" });
+      }
+      if (i % every === 0) svgText(svg, x + bw / 2, height - 8, label(d, true), { "text-anchor": "middle" });
+    });
+    box.replaceChildren(svg);
+  }
+
+  // Barras horizontais (empilhadas ou simples), com o rótulo da categoria à esquerda.
+  function bars(target, data, { label, series, valueFmt = (v) => num.format(v), title, labelWidth = 120 }) {
+    const box = document.getElementById(target);
+    const width = Math.max(280, box.clientWidth);
+    const row = 30, m = { t: 4, r: 40, b: 4, l: labelWidth };
+    const height = m.t + m.b + row * data.length;
+    const iw = width - m.l - m.r;
+    const totals = data.map((d) => series.reduce((a, sr) => a + (d[sr.key] || 0), 0));
+    const top = Math.max(1, ...totals);
+    const svg = s("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", "aria-label": title });
+    s("line", { x1: m.l, x2: m.l, y1: 0, y2: height, stroke: css("--axis"), "stroke-width": 1 }, svg);
+    data.forEach((d, i) => {
+      const y = m.t + row * i + (row - 18) / 2;
+      svgText(svg, m.l - 8, y + 13, label(d), { "text-anchor": "end" });
+      let acc = 0;
+      const visible = series.filter((sr) => (d[sr.key] || 0) > 0);
+      series.forEach((sr) => {
+        const v = d[sr.key] || 0;
+        if (!v) return;
+        const w = (v / top) * iw;
+        const x = m.l + (acc / top) * iw + (acc > 0 ? 2 : 0);
+        const ww = w - (acc > 0 ? 2 : 0);
+        const isEnd = sr === visible[visible.length - 1];
+        const p = isEnd ? barPath(x, y, ww, 18, "h") : `M${x},${y}h${ww}v18h${-ww}Z`;
+        const node = s("path", { d: p, fill: sr.color }, svg);
+        hover(node, label(d), series.map((x2) => ({ label: x2.label, value: valueFmt(d[x2.key] || 0), color: x2.color })));
+        acc += v;
+      });
+      svgText(svg, m.l + (totals[i] / top) * iw + 6, y + 13, valueFmt(totals[i]), { class: "val" });
+    });
+    box.replaceChildren(svg);
+  }
+
+  // Linhas com crosshair: uma leitura com todas as séries no dia sob o ponteiro.
+  function lines(target, data, { label, series, title, height = 220 }) {
+    const box = document.getElementById(target);
+    const width = Math.max(280, box.clientWidth);
+    const m = { t: 16, r: 12, b: 28, l: 32 };
+    const iw = width - m.l - m.r, ih = height - m.t - m.b;
+    const { top, ticks } = scale(Math.max(1, ...data.flatMap((d) => series.map((sr) => d[sr.key]))));
+    const svg = s("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", "aria-label": title });
+    for (const t of ticks) {
+      const y = m.t + ih - (t / top) * ih;
+      s("line", { x1: m.l, x2: width - m.r, y1: y, y2: y, stroke: t === 0 ? css("--axis") : css("--grid"), "stroke-width": 1 }, svg);
+      svgText(svg, m.l - 6, y + 4, num.format(t), { "text-anchor": "end" });
+    }
+    const X = (i) => m.l + (data.length === 1 ? iw / 2 : (iw * i) / (data.length - 1));
+    const Y = (v) => m.t + ih - (v / top) * ih;
+    const every = Math.ceil(data.length / Math.max(1, Math.floor(iw / 68)));
+    data.forEach((d, i) => { if (i % every === 0) svgText(svg, X(i), height - 8, label(d, true), { "text-anchor": "middle" }); });
+    for (const sr of series) {
+      s("path", {
+        d: data.map((d, i) => `${i ? "L" : "M"}${X(i)},${Y(d[sr.key])}`).join(""),
+        fill: "none", stroke: sr.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round",
+      }, svg);
+      const last = data.length - 1;
+      s("circle", { cx: X(last), cy: Y(data[last][sr.key]), r: 4, fill: sr.color, stroke: css("--surface-1"), "stroke-width": 2 }, svg);
+    }
+    const cross = s("line", { y1: m.t, y2: m.t + ih, stroke: css("--axis"), "stroke-width": 1, visibility: "hidden" }, svg);
+    const hit = s("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent", tabindex: 0, class: "mark",
+                            "aria-label": `${title}: use as setas para percorrer os dias` }, svg);
+    let idx = data.length - 1;
+    const at = (i, e) => {
+      idx = Math.max(0, Math.min(data.length - 1, i));
+      cross.setAttribute("x1", X(idx)); cross.setAttribute("x2", X(idx)); cross.setAttribute("visibility", "visible");
+      showTip(e, label(data[idx]), series.map((sr) => ({ label: sr.label, value: num.format(data[idx][sr.key]), color: sr.color })));
+    };
+    hit.addEventListener("pointermove", (e) => {
+      const b = svg.getBoundingClientRect();
+      const px = ((e.clientX - b.left) / b.width) * width;
+      at(Math.round(((px - m.l) / iw) * (data.length - 1)), e);
+    });
+    hit.addEventListener("focus", (e) => at(idx, e));
+    hit.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); at(idx + (e.key === "ArrowRight" ? 1 : -1), { type: "key", target: hit }); }
+    });
+    const off = () => { cross.setAttribute("visibility", "hidden"); hideTip(); };
+    hit.addEventListener("pointerleave", off); hit.addEventListener("blur", off);
+    box.replaceChildren(svg);
+  }
+
+  // Mapa de calor dia da semana × hora, rampa azul única (sequencial).
+  function heatmap(target, cells) {
+    const ramp = css("--seq").split(",").map((c) => c.trim());
+    const color = (v) => ramp[Math.min(ramp.length - 1, Math.round((v || 0) * (ramp.length - 1)))];
+    document.getElementById("escala").style.background = `linear-gradient(90deg, ${ramp.join(",")})`;
+    const box = document.getElementById(target);
+    const width = Math.max(280, box.clientWidth);
+    const hours = [...new Set(cells.map((c) => c.hora))].sort((a, b) => a - b);
+    const days = [...new Set(cells.map((c) => c.dia_semana))].sort((a, b) => a - b);
+    const m = { t: 18, r: 4, b: 4, l: 36 };
+    const cw = (width - m.l - m.r) / hours.length;
+    const ch = 30;
+    const height = m.t + m.b + ch * days.length;
+    const svg = s("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", "aria-label": "Ocupação por dia e horário" });
+    hours.forEach((h, j) => svgText(svg, m.l + cw * j + cw / 2, 12, `${h}h`, { "text-anchor": "middle" }));
+    days.forEach((d, i) => svgText(svg, m.l - 8, m.t + ch * i + ch / 2 + 4, WEEK[d], { "text-anchor": "end" }));
+    for (const c of cells) {
+      const i = days.indexOf(c.dia_semana), j = hours.indexOf(c.hora);
+      const node = s("rect", { x: m.l + cw * j + 1, y: m.t + ch * i + 1, width: Math.max(0, cw - 2), height: ch - 2, rx: 4, fill: color(c.ocupacao) }, svg);
+      hover(node, `${WEEK[c.dia_semana]}, ${c.hora}h`, [
+        { label: "ocupado", value: fmtPct(c.ocupacao) },
+        { label: c.consultas === 1 ? "consulta no período" : "consultas no período", value: num.format(c.consultas) },
+      ]);
+    }
+    box.replaceChildren(svg);
+  }
+
+  // ---- montagem ------------------------------------------------------------
+  function tile(label, value, note, { hero = false, meter, delta } = {}) {
+    const card = el("article", { class: `card tile${hero ? " hero" : ""}` });
+    card.appendChild(el("div", { class: "label" }, label));
+    card.appendChild(el("div", { class: "value" }, value));
+    if (meter !== undefined && meter !== null) {
+      const bar = el("div", { class: "meter", role: "presentation" }); const fill = el("span");
+      fill.style.width = `${Math.min(100, Math.round(meter * 100))}%`; bar.appendChild(fill); card.appendChild(bar);
+    }
+    if (note || delta) {
+      const n = el("div", { class: "note" });
+      if (delta) { const dlt = el("span", { class: delta.cls }, delta.text + " "); n.appendChild(dlt); }
+      if (note) n.appendChild(document.createTextNode(note));
+      card.appendChild(n);
+    }
+    return card;
+  }
+
+  function render(data) {
+    const v = data.visao_geral, ag = data.agenda, dm = data.demanda, at = data.atendimento;
+    document.getElementById("periodo").textContent = `Dados de ${dayLabel(data.hoje).toLowerCase()} · fuso de São Paulo`;
+    const gerado = new Date(data.gerado_em);
+    document.getElementById("gerado").textContent = `Atualizado às ${gerado.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`;
+
+    const diff = v.proximos_7_dias - v.anteriores_7_dias;
+    const delta = diff === 0 ? { cls: "", text: "igual aos 7 dias anteriores" }
+      : { cls: diff > 0 ? "delta-up" : "delta-down", text: `${diff > 0 ? "+" : "−"}${num.format(Math.abs(diff))} vs. 7 dias anteriores` };
+    document.getElementById("tiles").replaceChildren(
+      tile("Ocupação da agenda nos próximos 7 dias", fmtPct(v.ocupacao_7_dias),
+           `${num.format(v.proximos_7_dias)} de ${num.format(v.capacidade_7_dias)} horários`, { hero: true, meter: v.ocupacao_7_dias }),
+      tile("Consultas nos próximos 7 dias", num.format(v.proximos_7_dias), null, { delta }),
+      tile("Cancelamento no mês", fmtPct(v.taxa_cancelamento_mes), `${num.format(v.consultas_mes)} consultas no mês`),
+      tile("Remarcação no mês", fmtPct(v.taxa_remarcacao_mes), "consultas que mudaram de horário"),
+      tile("Pacientes novos no mês", num.format(v.pacientes_novos_mes), "primeira consulta marcada pelo bot"),
+      tile("Conversão do WhatsApp", fmtPct(v.conversao_30_dias), `${num.format(v.contatos_30_dias)} contatos em 30 dias`),
+    );
+
+    // Agenda
+    const mc = ag.mapa_calor;
+    document.getElementById("desc-calor").textContent =
+      `Consultas mantidas de ${shortDay(mc.inicio)} a ${shortDay(mc.fim)}, como parte de cada horário ocupado.`;
+    heatmap("calor", mc.celulas);
+    table("tab-calor", ["Dia", "Hora", "Consultas", "Ocupação"],
+          mc.celulas.map((c) => [WEEK[c.dia_semana], `${c.hora}h`, c.consultas, fmtPct(c.ocupacao)]));
+
+    document.getElementById("desc-proximos").textContent = `Consultas agendadas por dia; a agenda tem ${ag.horarios_por_dia} horários por dia.`;
+    columns("proximos", ag.proximos_dias, {
+      title: "Consultas nos próximos dias úteis", max: ag.horarios_por_dia,
+      label: (d, short) => (short ? shortDay(d.dia) : dayLabel(d.dia)),
+      series: [{ key: "consultas", label: "consultas", color: css("--series-1") }],
+    });
+    table("tab-proximos", ["Dia", "Consultas", "Ocupação"], ag.proximos_dias.map((d) => [dayLabel(d.dia), d.consultas, fmtPct(d.ocupacao)]));
+
+    // Demanda
+    const periodo = `De ${shortDay(dm.periodo.inicio)} a ${shortDay(dm.periodo.fim)} (últimos 30 dias e próximos 14).`;
+    document.getElementById("desc-esp").textContent = periodo;
+    document.getElementById("desc-tipo").textContent = `Consultas mantidas. ${periodo}`;
+    const esp = dm.especialidades;
+    const espSeries = [
+      { key: "agendadas", label: "Mantidas", color: css("--series-1") },
+      { key: "canceladas", label: "Canceladas", color: css("--series-2") },
+    ];
+    const tipoSeries = [
+      { key: "primeiras", label: "Primeira consulta", color: css("--series-1") },
+      { key: "retornos", label: "Retorno", color: css("--series-3") },
+    ];
+    legend("leg-esp", espSeries.map((x) => [x.label, x.color]));
+    legend("leg-tipo", tipoSeries.map((x) => [x.label, x.color]));
+    if (esp.length) {
+      bars("especialidades", esp, { title: "Consultas por especialidade", label: (d) => d.especialidade, series: espSeries });
+      const kept = esp.filter((d) => d.primeiras + d.retornos > 0);
+      kept.length ? bars("tipos", kept, { title: "Primeira consulta e retorno", label: (d) => d.especialidade, series: tipoSeries }) : empty("tipos");
+    } else { empty("especialidades"); empty("tipos"); }
+    table("tab-esp", ["Especialidade", "Mantidas", "Canceladas"], esp.map((d) => [d.especialidade, d.agendadas, d.canceladas]));
+    table("tab-tipo", ["Especialidade", "Primeira consulta", "Retorno"], esp.map((d) => [d.especialidade, d.primeiras, d.retornos]));
+
+    const conv = dm.convenios;
+    const convSeries = conv.series.map((name, i) => ({ key: name, label: name, color: css(`--series-${i + 1}`) }));
+    legend("leg-conv", convSeries.map((x) => [x.label, x.color]));
+    if (convSeries.length) {
+      columns("convenios", conv.meses, { title: "Convênios por mês", label: (d) => monthLabel(d.mes), series: convSeries });
+    } else { empty("convenios"); }
+    table("tab-conv", ["Mês", ...conv.series], conv.meses.map((d) => [monthLabel(d.mes), ...conv.series.map((k) => d[k])]));
+
+    // Atendimento do bot
+    const movSeries = [
+      { key: "marcacoes", label: "Marcações", color: css("--series-1") },
+      { key: "remarcacoes", label: "Remarcações", color: css("--series-2") },
+      { key: "cancelamentos", label: "Cancelamentos", color: css("--series-3") },
+    ];
+    legend("leg-mov", movSeries.map((x) => [x.label, x.color]), true);
+    lines("movimentacoes", at.movimentacoes, {
+      title: "Marcações, remarcações e cancelamentos por dia",
+      label: (d, short) => (short ? shortDay(d.dia) : dayLabel(d.dia)), series: movSeries,
+    });
+    table("tab-mov", ["Dia", "Marcações", "Remarcações", "Cancelamentos"],
+          at.movimentacoes.map((d) => [dayLabel(d.dia), d.marcacoes, d.remarcacoes, d.cancelamentos]));
+
+    const first = at.funil[0].contatos;
+    const funil = at.funil.map((f) => ({ ...f, share: first ? f.contatos / first : null }));
+    if (first) {
+      bars("funil", funil, {
+        title: "Do contato à consulta", label: (d) => d.etapa, labelWidth: 160,
+        series: [{ key: "contatos", label: "contatos", color: css("--series-1") }],
+        valueFmt: (n) => num.format(n),
+      });
+    } else { empty("funil"); }
+    table("tab-funil", ["Etapa", "Contatos", "% do total"], funil.map((f) => [f.etapa, f.contatos, fmtPct(f.share)]));
+
+    const antTotal = at.antecedencia.reduce((a, b) => a + b.consultas, 0);
+    if (antTotal) {
+      columns("antecedencia", at.antecedencia, {
+        title: "Antecedência da marcação", label: (d) => d.faixa,
+        series: [{ key: "consultas", label: "consultas", color: css("--series-1") }],
+      });
+    } else { empty("antecedencia"); }
+    table("tab-ant", ["Antecedência", "Consultas"], at.antecedencia.map((d) => [d.faixa, d.consultas]));
+  }
+
+  // ---- dados, tema e atualização -------------------------------------------
+  let current = null;
+  const main = document.getElementById("conteudo");
+  async function load() {
+    if (current) main.classList.add("stale");
+    try {
+      const res = await fetch("/painel/dados", { cache: "no-store" });
+      if (!res.ok) throw new Error(res.status);
+      current = await res.json();
+      render(current);
+    } catch (err) {
+      document.getElementById("periodo").textContent = current
+        ? "Não foi possível atualizar agora; mostrando os últimos dados carregados."
+        : "Não foi possível carregar os dados do painel agora. Tente de novo em instantes.";
+    } finally { main.classList.remove("stale"); }
+  }
+  const root = document.documentElement;
+  const saved = localStorage.getItem("painel-tema");
+  if (saved) root.dataset.theme = saved;
+  document.getElementById("tema").addEventListener("click", () => {
+    const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    root.dataset.theme = dark ? "light" : "dark";
+    localStorage.setItem("painel-tema", root.dataset.theme);
+    if (current) render(current);
+  });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => current && render(current));
+  let resize;
+  window.addEventListener("resize", () => { clearTimeout(resize); resize = setTimeout(() => current && render(current), 150); });
+  load();
+  setInterval(load, 5 * 60 * 1000);
+})();
+</script>
+</body>
+</html>
