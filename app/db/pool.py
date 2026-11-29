@@ -29,6 +29,7 @@ async def open_pool(
         timeout=timeout,
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         configure=_configure,
+        check=AsyncConnectionPool.check_connection,
         open=False,
     )
     try:
