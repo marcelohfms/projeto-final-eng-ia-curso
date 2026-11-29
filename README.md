@@ -104,7 +104,7 @@ Perguntas sobre uma especialidade (o que ela atende, exames, procedimentos, prep
 1. **Roteamento:** o nó `rotear_especialidade` pede ao Claude Haiku (saída estruturada, sem thinking) a especialidade da última mensagem, usando as anteriores para entender perguntas de seguimento. Assuntos gerais vão direto ao `agent`.
 2. **Busca híbrida** (`app/rag/retriever.py`), filtrada por `metadata->>'especialidade'`:
    - semântica: 20 trechos mais próximos pelo embedding (`text-embedding-3-small`, distância de cosseno, índice HNSW);
-   - palavras-chave: 20 primeiros do full-text search em português (`fts`, índice GIN; termos combinados com OU e ordenados por `ts_rank_cd`);
+   - palavras-chave: 20 primeiros do full-text search em português (`fts`, índice GIN; termos combinados com OU e ordenados por `ts_rank_cd`). Além das stopwords do Postgres, saem as palavras de conversa ("oi", "queria", "pra"...) e os termos presentes em mais de 25% dos trechos (ver `evals/resultados/comparacao-stopwords.md`);
    - fusão com **RRF** (k=60) → 10 candidatos.
 3. **Reranking:** o Claude Haiku ordena os 10 candidatos pela utilidade para a pergunta; os **4 melhores** entram no prompt do sistema. Se o reranking falhar, vale a ordem do RRF.
 

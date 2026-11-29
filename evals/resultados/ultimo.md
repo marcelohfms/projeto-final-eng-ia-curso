@@ -1,4 +1,4 @@
-# Avaliação do retriever — 29/11/2026 18:11
+# Avaliação do retriever — 29/11/2026 18:20
 
 421 perguntas sintéticas (uma por trecho), cada uma buscada na especialidade do trecho de origem.
 
@@ -7,10 +7,10 @@
 | Etapa | hit@1 | hit@3 | hit@4 | hit@10 | mrr | encontrado | posição média |
 |---|---|---|---|---|---|---|---|
 | Semântica (top 20) | 63.2% | 86.7% | 90.5% | 97.6% | 0.759 | 99.8% | 2.14 |
-| Palavras-chave (top 20) | 15.4% | 41.3% | 51.1% | 81.7% | 0.342 | 94.1% | 5.47 |
-| Híbrida RRF (top 10) | 39.9% | 75.5% | 81.7% | 94.1% | 0.592 | 94.1% | 2.37 |
-| RRF + rerank (top 4) | 67.5% | 90.3% | 93.6% | 93.6% | 0.787 | 93.6% | 1.41 |
-| Roteador + RRF + rerank (top 4) | 65.3% | 86.9% | 90.3% | 90.3% | 0.760 | 90.3% | 1.41 |
+| Palavras-chave (top 20) | 23.5% | 51.1% | 64.4% | 87.9% | 0.428 | 97.4% | 4.52 |
+| Híbrida RRF (top 10) | 48.9% | 80.8% | 87.6% | 97.1% | 0.665 | 97.1% | 2.14 |
+| RRF + rerank (top 4) | 69.8% | 91.7% | 96.2% | 96.2% | 0.810 | 96.2% | 1.42 |
+| Roteador + RRF + rerank (top 4) | 67.2% | 88.4% | 92.9% | 92.9% | 0.780 | 92.9% | 1.43 |
 
 ## Roteador
 
@@ -36,26 +36,26 @@ Acurácia: **96.4%** (15 erros em 421).
 
 | Especialidade | n | hit@1 | hit@4 | MRR |
 |---|---|---|---|---|
-| cardiologia | 53 | 73.6% | 96.2% | 0.838 |
-| clinica_geral | 52 | 61.5% | 88.5% | 0.737 |
-| dermatologia | 52 | 67.3% | 92.3% | 0.782 |
-| ginecologia | 52 | 63.5% | 96.2% | 0.777 |
-| nutricao | 53 | 66.0% | 90.6% | 0.770 |
-| ortopedia | 53 | 67.9% | 98.1% | 0.803 |
-| pediatria | 53 | 66.0% | 92.5% | 0.778 |
-| psicologia | 53 | 73.6% | 94.3% | 0.811 |
+| cardiologia | 53 | 77.4% | 100.0% | 0.865 |
+| clinica_geral | 52 | 67.3% | 94.2% | 0.790 |
+| dermatologia | 52 | 73.1% | 96.2% | 0.822 |
+| ginecologia | 52 | 65.4% | 98.1% | 0.800 |
+| nutricao | 53 | 75.5% | 96.2% | 0.843 |
+| ortopedia | 53 | 73.6% | 94.3% | 0.827 |
+| pediatria | 53 | 62.3% | 94.3% | 0.761 |
+| psicologia | 53 | 64.2% | 96.2% | 0.770 |
 
 ## Exemplos em que o trecho certo não ficou em 1º (após rerank)
 
-- "Oi, queria saber se o Dr. Rafael costuma olhar também o histórico da família e como é a rotina de sono e de exercício, ou se é só pressão e eletrocardiograma mesmo?" — `cardiologia/01-atendimento-e-profissional.md#Abordagem do consultório` (sem 1, kw 3, rrf 2, rerank 2)
-- "Oi, queria saber se o Dr. Rafael Moura já passa a receita e o atestado na própria consulta de cardiologia ou se tenho que voltar outro dia para pegar?" — `cardiologia/02-primeira-consulta-e-retorno.md#Dinâmica da consulta` (sem 8, kw 10, rrf 8, rerank 2)
-- "Oi, tenho consulta de cardiologia com o Dr. Rafael Moura. Se eu me atrasar uns 20 minutinhos, ainda consigo ser atendido ou perco a vez?" — `cardiologia/02-primeira-consulta-e-retorno.md#Atrasos, cancelamento e acompanhante` (sem 1, kw 10, rrf 3, rerank 2)
-- "Oi, queria saber se o Dr. Rafael Moura faz o exame de Holter ou o MAPA aí na clínica mesmo, ou eu tenho que procurar outro lugar?" — `cardiologia/04-perguntas-frequentes.md#Consulta, acompanhante e atendimento` (sem 2, kw 1, rrf 1, rerank 2)
-- "Oi, tudo bem? Até que horas dá pra cancelar a consulta de cardiologia sem pagar nada? Não sei se consigo ir." — `cardiologia/04-perguntas-frequentes.md#Documentos, atestado, atrasos e cancelamento` (sem 1, kw 3, rrf 1, rerank 2)
-- "Oi, tenho consulta de cardiologia na Vila Aurora. Vou de carro, o estacionamento do lado tem alguma tarifa ou dá pra ficar um tempo de graça?" — `cardiologia/06-preparo-documentos-e-acessibilidade.md#Chegada e estacionamento` (sem 1, kw 6, rrf 2, rerank 2)
-- "Oi, fiz consulta com o Dr. Rafael Moura há pouco tempo. Se eu voltar pra ele por causa da mesma queixa, precisa pagar de novo ou é sem custo?" — `cardiologia/07-valores-convenios-e-documentos.md#Retorno sem custo` (sem 1, kw 14, rrf 6, rerank 2)
-- "Oi, queria saber se o plano cobre o exame de MAPA e o Holter que o cardiologista pediu. Quanto fica particular caso não cubra?" — `cardiologia/07-valores-convenios-e-documentos.md#Exames: valores e cobertura` (sem 1, kw 3, rrf 1, rerank 2)
-- "Oi, tenho consulta de cardiologia com o Dr. Rafael Moura. Se eu precisar cancelar ou remarcar, até quanto tempo antes não é cobrado? Se avisar em cima da hora, o que acontece?" — `cardiologia/08-acompanhamento-e-contato.md#Sinais de alerta` (sem 2, kw 3, rrf 3, rerank 2)
-- "Oi, queria saber se a Dra. Helena consegue passar o remédio da pressão e do diabetes de uso contínuo, ou se preciso marcar consulta toda vez que acabar?" — `clinica_geral/01-atendimento-e-profissional.md#O que a Clínica Geral acompanha` (sem 4, kw 2, rrf 2, rerank 2)
-- "Oi, não sei qual especialista procurar. Estou com umas queixas variadas e queria saber se a clínica geral resolve isso ou se preciso já marcar com outro médico." — `clinica_geral/01-atendimento-e-profissional.md#Quando procurar a Clínica Geral` (sem 1, kw 2, rrf 1, rerank 2)
-- "Oi, meu filho tem 12 anos. Vocês atendem ele na clínica geral ou tem que ser na pediatria? E ele precisa ir com alguém?" — `clinica_geral/01-atendimento-e-profissional.md#Público atendido` (sem 3, kw 3, rrf 2, rerank 2)
+- "Oi, queria saber se a consulta de cardiologia com o Dr. Rafael pode ser parcelada no cartão. E se meu plano não for um dos aceitos, vocês emitem recibo pra eu pedir reembolso?" — `cardiologia/01-atendimento-e-profissional.md#Valor e convênios` (sem 4, kw 3, rrf 2, rerank 2)
+- "Oi, tenho consulta de cardiologia com o Dr. Rafael Moura. Se eu me atrasar uns 20 minutinhos, ainda consigo ser atendido ou perco a vez?" — `cardiologia/02-primeira-consulta-e-retorno.md#Atrasos, cancelamento e acompanhante` (sem 1, kw 8, rrf 2, rerank 2)
+- "Oi, fiz uma consulta com o Dr. Rafael há uns 20 dias e agora preciso voltar pra ele mostrar os exames. Se eu marcar essa semana, tem algum custo ou sai de graça?" — `cardiologia/02-primeira-consulta-e-retorno.md#Retorno em Cardiologia` (sem 2, kw 3, rrf 1, rerank 2)
+- "Oi, queria saber se o Dr. Rafael Moura faz o exame de Holter ou o MAPA aí na clínica mesmo, ou eu tenho que procurar outro lugar?" — `cardiologia/04-perguntas-frequentes.md#Consulta, acompanhante e atendimento` (sem 2, kw 1, rrf 2, rerank 2)
+- "Oi, queria saber se consigo marcar minha consulta de cardiologia pelo WhatsApp mesmo, ou se tenho que ligar? E se for de madrugada, alguém responde?" — `cardiologia/08-acompanhamento-e-contato.md#Canais de contato` (sem 1, kw 9, rrf 3, rerank 2)
+- "Oi, eu tenho plano Porto Claro Saúde. Vocês atendem pela Cardiologia com esse convênio ou preciso pagar particular e pedir reembolso?" — `cardiologia/07-valores-convenios-e-documentos.md#Convênios aceitos` (sem 1, kw 3, rrf 2, rerank 2)
+- "Oi, queria saber se a consulta de clínica geral com a Dra. Helena sai pelo meu plano ou se vou ter que pagar particular. Se pagar do bolso, dá pra pedir reembolso depois?" — `clinica_geral/01-atendimento-e-profissional.md#Valores e convênios da Clínica Geral` (sem 2, kw 3, rrf 2, rerank 2)
+- "Oi, tudo bem? Tenho consulta com a Dra. Helena na clínica geral. Até que horas posso chegar depois do horário marcado sem perder a consulta?" — `clinica_geral/02-primeira-consulta-e-retorno.md#Chegada, atraso e tolerância` (sem 2, kw 14, rrf 7, rerank 2)
+- "Oi, fiz uma consulta com a Dra. Helena há uns 20 dias e preciso voltar para ver os resultados dos exames. Preciso pagar de novo ou sai de graça?" — `clinica_geral/02-primeira-consulta-e-retorno.md#Retorno em Clínica Geral` (sem 2, kw 2, rrf 1, rerank 2)
+- "Oi, tudo bem? Preciso de uma receita ou atestado, mas a Dra. Helena pode mandar pelo WhatsApp sem eu ir na consulta?" — `clinica_geral/02-primeira-consulta-e-retorno.md#Receitas e atestados` (sem 2, kw 3, rrf 2, rerank 2)
+- "Doutora, eu tenho pressão alta e diabetes há anos. De quanto em quanto tempo eu preciso voltar na clínica para revisar e fazer os exames de controle?" — `clinica_geral/05-motivos-de-consulta-comuns.md#Acompanhamento de condições crônicas` (sem 1, kw 5, rrf 2, rerank 2)
+- "Oi, tenho consulta de clínica geral com a Dra. Helena e queria saber se preciso fazer alguma coisa antes, tipo jejum ou algum preparo especial? Vou também tirar uns exames de sangue no mesmo dia." — `clinica_geral/06-preparo-documentos-e-acessibilidade.md#Como se preparar` (sem 1, kw 2, rrf 1, rerank 2)

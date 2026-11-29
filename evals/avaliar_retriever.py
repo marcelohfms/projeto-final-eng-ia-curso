@@ -70,6 +70,10 @@ async def main() -> None:
     parser.add_argument("--sem-rerank", action="store_true", help="não chama o Haiku para reordenar")
     parser.add_argument("--sem-roteador", action="store_true", help="não mede o roteamento ponta a ponta")
     parser.add_argument("--concorrencia", type=int, default=6)
+    parser.add_argument("--max-df", type=float, default=None,
+                        help="corte de frequência no corpus para a busca por palavras-chave (padrão do app; 0 desliga)")
+    parser.add_argument("--sem-stopwords-conversa", action="store_true", help="não remove as palavras de conversa")
+    parser.add_argument("--rotulo", default="", help="nome da variação no relatório")
     args = parser.parse_args()
     load_dotenv(ROOT / ".env")
 
@@ -79,7 +83,12 @@ async def main() -> None:
 
     pool = await open_pool(os.environ["DATABASE_URL"], max_size=args.concorrencia)
     helper = build_helper_model(model=PromptFile.load(DEFAULT_PROMPT_FILE).model)
-    retriever = HybridRetriever(pool, build_embeddings(os.environ["OPENAI_API_KEY"]))
+    opcoes = {}
+    if args.max_df is not None:
+        opcoes["max_doc_freq"] = args.max_df or None
+    if args.sem_stopwords_conversa:
+        opcoes["chat_stopwords"] = frozenset()
+    retriever = HybridRetriever(pool, build_embeddings(os.environ["OPENAI_API_KEY"]), **opcoes)
     reranker = LLMReranker(helper, top_n=TOP_DOCUMENTS)
     router = SpecialtyRouter(helper)
     ids = await _ids_por_chave(pool)
@@ -140,7 +149,8 @@ async def main() -> None:
          "roteador": roteador, "erros": erros, "itens": validos}, ensure_ascii=False, indent=1), encoding="utf-8")
 
     piores = sorted((r for r in validos if (r["posicoes"]["rerank"] or 99) > 1), key=lambda r: r["posicoes"]["rerank"] or 99)
-    md = [f"# Avaliação do retriever — {inicio:%d/%m/%Y %H:%M}", "",
+    titulo = f"# Avaliação do retriever — {inicio:%d/%m/%Y %H:%M}" + (f" ({args.rotulo})" if args.rotulo else "")
+    md = [titulo, "",
           f"{len(validos)} perguntas sintéticas (uma por trecho), cada uma buscada na especialidade do trecho de origem.", "",
           "## Métricas por etapa", "", _tabela(resumo), ""]
     if roteador:
@@ -156,7 +166,8 @@ async def main() -> None:
     if erros:
         md += ["", f"{len(erros)} perguntas sem trecho correspondente no banco."]
     (RESULTADOS / f"{stamp}.md").write_text("\n".join(md) + "\n", encoding="utf-8")
-    (RESULTADOS / "ultimo.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    if not args.limite and not args.rotulo:
+        (RESULTADOS / "ultimo.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
     print(_tabela(resumo))
     if roteador:
