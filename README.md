@@ -31,6 +31,7 @@ WhatsApp ──► UAZAPI ──POST /webhook──► FastAPI
 | `consultar_agendamentos` | Lista as próximas consultas do contato. É usada para achar o evento antes de remarcar ou cancelar. |
 | `reagendar_consulta` | Muda o horário de um evento existente e avisa os convidados. |
 | `cancelar_consulta` | Remove o evento e avisa os convidados. |
+| `dados_paciente` | Devolve o cadastro (convênio, e-mail e consultas) de um paciente já atendido pelo número do contato. Só existe junto com as tools de agenda e exige o banco. |
 
 Regras da agenda, em [app/scheduling/rules.py](app/scheduling/rules.py):
 - Atendimento de segunda a sexta, das 9h às 18h, em blocos de 1 hora (o último começa às 17h).
@@ -67,6 +68,30 @@ Segurança:
 
 **Alternativa local:** `uv run python -m scripts.google_auth client_secret.json` faz o mesmo fluxo com o redirect `http://localhost:8080/` e grava o token no `.env`.
 
+## Banco de dados (Supabase)
+
+Com `DATABASE_URL` definida, o histórico das conversas vai para o Postgres (checkpointer do LangGraph, schema `langgraph`) e o bot lembra dos pacientes de cada número (schema `clinica`). Sem ela, o app roda como antes, com `InMemorySaver` e sem memória de paciente. Com ela definida e o banco inacessível, o app não sobe.
+
+1. No painel do Supabase, abra o projeto → **Connect** → **Session pooler** e copie a connection string, na porta 5432: `postgresql://postgres.<ref>:<senha>@aws-0-<região>.pooler.supabase.com:5432/postgres`.
+2. No Easypanel, em **Environment**, cadastre `DATABASE_URL` com essa string e faça o **Deploy**.
+3. As migrações de `db/migrations/` rodam sozinhas na subida do app.
+
+O prompt recebe só os primeiros nomes dos pacientes do número. Convênio, e-mail, especialidade e datas só chegam ao modelo pela tool `dados_paciente`.
+
+Views de relatório, no schema `clinica` (para consultar no SQL Editor ou em uma ferramenta de BI):
+- `relatorio_consultas`
+- `relatorio_consultas_por_dia`
+- `relatorio_movimentacoes_por_dia`
+- `relatorio_pacientes`
+- `relatorio_contatos`
+
+Para rodar os testes de banco (`tests/db`) localmente, suba um Postgres com Docker:
+
+```bash
+docker run -d --name pg-teste -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgres:17
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5433/postgres uv run pytest tests/db
+```
+
 ## Estrutura
 
 ```
@@ -85,13 +110,15 @@ app/
 │   ├── llm.py               # ChatAnthropic e normalização da resposta (texto, recusa)
 │   ├── prompts.py           # carrega e renderiza arquivos .prompt (Dotprompt)
 │   └── tools/
-│       └── scheduling.py    # as 5 tools de agendamento
+│       └── scheduling.py    # as tools de agendamento e `dados_paciente`
+├── db/                      # Postgres (Supabase): pool, repositório de pacientes e migrações
 ├── scheduling/
 │   └── rules.py             # regras da agenda, sem I/O: horários, turnos, sorteio
 └── integrations/google/
     ├── calendar.py          # cliente da Google Calendar API (refresh token)
     └── oauth.py             # fluxo OAuth (PKCE) e armazenamento do token
 
+db/migrations/               # SQL das tabelas (schema clinica) e das views de relatório
 prompts/                     # clinica.prompt (padrão, clínica fictícia) e atendimento.prompt
 scripts/                     # chat_local, configure_webhook, google_auth
 tests/                       # espelha app/; fakes compartilhados em tests/fakes.py
@@ -193,6 +220,7 @@ A **Clínica Aurora** é fictícia. Nomes, endereço, valores, convênios e regr
 | `GOOGLE_REFRESH_TOKEN` | (vazio) | Alternativa ao arquivo: refresh token fixo |
 | `GOOGLE_CALENDAR_ID` | `primary` | Agenda onde os eventos são criados |
 | `CALENDAR_EVENT_LOCATION` | (vazio) | Campo "local" dos eventos |
+| `DATABASE_URL` | (vazio) | Connection string do Session pooler do Supabase (porta 5432). Sem ela, o bot roda sem banco |
 | `PROMPT_FILE` | `prompts/clinica.prompt` | Arquivo `.prompt` usado (define modelo, effort e instruções) |
 
 ## Limitações atuais

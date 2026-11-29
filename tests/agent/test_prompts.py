@@ -69,3 +69,22 @@ async def test_clinic_prompt_switches_on_scheduling_flag():
     off = (await prompt.render({"today": "hoje", "scheduling_enabled": False}))[0].content
     assert "buscar_horarios" in on and "não tem acesso à agenda" not in on
     assert "buscar_horarios" not in off and "não tem acesso à agenda" in off
+
+
+async def test_clinic_prompt_lists_known_patients_and_mentions_dados_paciente():
+    prompt = PromptFile.load(DEFAULT_PROMPT_FILE)
+    msgs = await prompt.render({"today": "x", "scheduling_enabled": True, "known_patients": ["Ana", "Júlia"]})
+    text = msgs[0].text
+    assert "Ana" in text and "Júlia" in text and "dados_paciente" in text
+
+
+async def test_clinic_prompt_without_known_patients_has_no_block():
+    prompt = PromptFile.load(DEFAULT_PROMPT_FILE)
+    for variables in (
+        {"today": "x", "scheduling_enabled": True},
+        {"today": "x", "scheduling_enabled": True, "known_patients": []},
+        {"today": "x", "known_patients": ["Ana"]},  # sem agenda, dados_paciente não existe
+    ):
+        text = (await prompt.render(variables))[0].text
+        assert "dados_paciente" not in text
+        assert "já atendidos por este número" not in text
