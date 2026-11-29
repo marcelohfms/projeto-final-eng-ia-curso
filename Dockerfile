@@ -22,7 +22,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # --- runtime: só Python + venv + código ---------------------------------------
 FROM python:3.13-slim-bookworm
 
-RUN groupadd --system app && useradd --system --gid app --home /app app
+# /data: ponto de montagem do volume onde fica o token do Google (GOOGLE_TOKEN_FILE).
+# Criado com dono "app" para que um volume novo herde a permissão de escrita.
+RUN groupadd --system app && useradd --system --gid app --home /app app \
+    && mkdir -p /data && chown app:app /data
 
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app

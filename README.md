@@ -10,30 +10,83 @@ WhatsApp ──► UAZAPI ──POST /webhook──► FastAPI
                                           ▼ (tarefa em background)
                      Bot: deduplica, debounce (agrupa rajadas), "digitando…"
                                           ▼
-                     LangGraph: START → generate_reply → send_reply → END
-                                          │                 │
-                              Claude Haiku 5.5      UAZAPI POST /send/text
+             LangGraph: START → agent ⇄ tools (Google Calendar) → send_reply → END
+                                  │                                  │
+                          Claude Haiku 5.5                  UAZAPI POST /send/text
 ```
 
 - O estado do grafo é um `MessagesState`. O histórico de cada conversa fica no checkpointer do LangGraph, com `thread_id = chatid`, e é podado com `RemoveMessage` para guardar só as últimas `HISTORY_LIMIT` mensagens.
+- O prompt fica em um arquivo `.prompt` no formato [Dotprompt](https://google.github.io/dotprompt/). O cabeçalho YAML define o modelo e o effort, e o corpo é um template Handlebars renderizado a cada turno com a data de hoje (`today`) e o nome do contato no WhatsApp (`contact_name`).
 - O Claude é chamado pelo `ChatAnthropic` (`langchain-anthropic`). O histórico guarda só o texto das respostas, sem os blocos de thinking: no Haiku 5.5, reenviar thinking depois de editar mensagens antigas retorna erro, e a janela deslizante edita o histórico.
 - Não respondemos a mensagens `fromMe`, `wasSentByApi`, grupos (desligados por padrão), status, canais e mensagens sem texto. Isso evita que o bot responda a si mesmo.
 - O webhook só aceita payloads que trazem o `token` da nossa instância.
 - **Debounce:** quando o contato manda várias mensagens seguidas, o bot espera `DEBOUNCE_SECONDS` sem mensagem nova e responde uma vez só, juntando os textos em um único turno. Mensagens que chegam enquanto o Claude ainda está respondendo entram no ciclo seguinte.
 
+## Tools de agendamento
+
+| Tool | O que faz |
+|---|---|
+| `buscar_horarios` | Sorteia 3 horários livres. Com turno (`manha` ou `tarde`), os 3 são do turno; sem preferência, 2 de manhã e 1 à tarde ou o contrário. Aceita um dia específico (`AAAA-MM-DD`); sem dia, busca nos próximos 5 dias úteis. |
+| `agendar_consulta` | Cria o evento na agenda. Se o paciente informar e-mail, ele recebe o convite. |
+| `consultar_agendamentos` | Lista as próximas consultas do contato. É usada para achar o evento antes de remarcar ou cancelar. |
+| `reagendar_consulta` | Muda o horário de um evento existente e avisa os convidados. |
+| `cancelar_consulta` | Remove o evento e avisa os convidados. |
+
+Regras da agenda, em [app/scheduling.py](app/scheduling.py):
+- Atendimento de segunda a sexta, das 9h às 18h, em blocos de 1 hora (o último começa às 17h).
+- A manhã vai até as 12h.
+- É preciso marcar com pelo menos 1 hora de antecedência.
+- Um horário só fica livre se nenhum evento ocupado da agenda se sobrepõe a ele.
+
+O `chat_id` da conversa é injetado nas tools pelo estado do grafo (`InjectedState`) e não aparece no schema que o modelo vê. Cada evento guarda o `chat_id` em `extendedProperties.private`, então um contato só consulta, remarca ou cancela os próprios agendamentos. Marcações e remarcações rodam sob um lock e conferem a disponibilidade de novo, logo antes de gravar.
+
+Todas as especialidades usam uma única agenda: um horário ocupado vale para a clínica inteira.
+
+### Configurar o Google Calendar (OAuth)
+
+**No Google Cloud Console**
+1. Ative a **Google Calendar API** no projeto.
+2. Em **Google Auth Platform**, configure a tela de consentimento (público **Externo**) com o escopo `https://www.googleapis.com/auth/calendar.events`. Depois **publique o app** ("Em produção"): em modo de teste, o refresh token expira em 7 dias. Como o app não é verificado, o Google mostra um aviso no login; clique em "Avançado" e continue.
+3. Crie um cliente OAuth **Aplicativo da Web** com o URI de redirecionamento autorizado `https://eng-ia-curso-projeto-final.zpriuq.easypanel.host/oauth/google/callback`. Para usar também o script local, cadastre `http://localhost:8080/`.
+
+**No Easypanel**
+1. Em **Mounts**, crie um volume montado em `/data`.
+2. Em **Environment**, cadastre:
+   - `GOOGLE_OAUTH_CLIENT_ID` e `GOOGLE_OAUTH_CLIENT_SECRET`;
+   - `OAUTH_ADMIN_TOKEN`, uma chave longa e aleatória que protege a página de conexão;
+   - `GOOGLE_TOKEN_FILE=/data/google_token.json`;
+   - `GOOGLE_OAUTH_REDIRECT_URI`, com exatamente o URI cadastrado no Google.
+3. Faça o deploy, abra `https://SEU-DOMINIO/oauth/google/start`, digite a chave e entre com a conta dona da agenda.
+
+O callback salva o refresh token no volume e liga as tools na hora, sem precisar de redeploy. O `GET /health` mostra `calendar_connected`. Sem `GOOGLE_TOKEN_FILE`, a página mostra o token uma única vez, para você salvar em `GOOGLE_REFRESH_TOKEN`.
+
+Segurança:
+- A página de conexão só existe quando `OAUTH_ADMIN_TOKEN` está definido.
+- A chave vai no corpo do formulário, e não na URL, para não aparecer nos logs.
+- O callback só aceita o `state` emitido pelo próprio app (uso único, válido por 10 minutos) e usa PKCE.
+
+**Alternativa local:** `uv run python -m scripts.google_auth client_secret.json` faz o mesmo fluxo com o redirect `http://localhost:8080/` e grava o token no `.env`.
+
 ## Estrutura
 
 | Arquivo | Função |
 |---|---|
-| `app/main.py` | FastAPI: `POST /webhook` e `GET /health` |
+| `app/main.py` | FastAPI: `POST /webhook`, `GET /health` e rotas OAuth do Google |
 | `app/webhook.py` | Lê o payload do evento `messages` e aplica os filtros |
 | `app/bot.py` | Deduplicação, debounce, lock por conversa, presença "digitando" e mensagem de erro |
 | `app/graph.py` | Grafo LangGraph (estado, nós e arestas) |
 | `app/llm.py` | Configuração do `ChatAnthropic` e normalização da resposta (texto, recusa) |
+| `app/scheduling.py` | Regras de horário e as 5 tools de agendamento |
+| `app/google_oauth.py` | Fluxo OAuth do app (`/oauth/google/start` e `/callback`, PKCE) e armazenamento do token |
+| `app/google_calendar.py` | Cliente da Google Calendar API (OAuth com refresh token) |
 | `app/uazapi.py` | Cliente da UAZAPI (`/send/text`, `/message/presence`, `/webhook`) |
-| `app/config.py` | Variáveis de ambiente e prompt de sistema padrão |
+| `app/config.py` | Variáveis de ambiente |
+| `app/prompts.py` | Carrega e renderiza arquivos `.prompt` (Dotprompt) |
+| `prompts/clinica.prompt` | Prompt da Clínica Aurora, uma clínica fictícia (padrão) |
+| `prompts/atendimento.prompt` | Prompt genérico de atendimento |
 | `scripts/chat_local.py` | Conversa com o bot no terminal, sem WhatsApp |
 | `scripts/configure_webhook.py` | Configura o webhook da instância na UAZAPI |
+| `scripts/google_auth.py` | Autoriza o acesso ao Google Calendar e grava o refresh token no `.env` |
 | `Dockerfile` | Imagem de produção (uv, Python 3.13, usuário sem root) |
 | `.github/workflows/deploy.yml` | Roda os testes e dispara o deploy no Easypanel a cada push na `main` |
 
@@ -49,7 +102,8 @@ cp .env.example .env   # preencha ANTHROPIC_API_KEY, UAZAPI_BASE_URL e UAZAPI_TO
 **1. Testar só o modelo, no terminal** (precisa apenas de `ANTHROPIC_API_KEY`):
 
 ```bash
-uv run python -m scripts.chat_local
+uv run python -m scripts.chat_local                       # usa prompts/clinica.prompt
+uv run python -m scripts.chat_local prompts/atendimento.prompt --nome "Ana Souza"
 ```
 
 **2. Subir o servidor:**
@@ -88,22 +142,53 @@ uv run pytest
 
 Rode com uma réplica só: o debounce, a deduplicação e o histórico ficam na memória do processo.
 
+## Prompts (Dotprompt)
+
+```
+---
+model: anthropic/claude-haiku-5-5
+config:
+  effort: low            # low | medium | high | xhigh | max
+  maxOutputTokens: 16000
+input:
+  schema:
+    today: string, data de hoje por extenso
+    contact_name?: string, nome do contato no WhatsApp
+---
+{{role "system"}}
+Você é a Lia, assistente virtual da Clínica Aurora...
+Hoje é {{today}}.
+{{#if contact_name}}O nome do contato é {{contact_name}}.{{/if}}
+```
+
+- Só são aceitos modelos `anthropic/...`. Os testes validam todos os arquivos de `prompts/`.
+- O template pode ter mensagens `{{role "user"}}` e `{{role "model"}}` como exemplos (few-shot). Elas são enviadas antes do histórico.
+- Para trocar de prompt, defina `PROMPT_FILE`.
+
+A **Clínica Aurora** é fictícia. Nomes, endereço, valores, convênios e regras foram inventados para o projeto. Os números de emergência citados no prompt, SAMU (192) e CVV (188), são os reais do Brasil.
+
 ## Variáveis de ambiente
 
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | (obrigatória) | Chave da API da Anthropic |
-| `ANTHROPIC_MODEL` | `claude-haiku-5-5` | Modelo usado |
-| `ANTHROPIC_EFFORT` | `low` | Nível de esforço (`low`…`max`) |
 | `UAZAPI_BASE_URL` | (obrigatória) | Server URL do seu servidor UAZAPI |
 | `UAZAPI_TOKEN` | (obrigatória) | Token da instância |
 | `HISTORY_LIMIT` | `20` | Quantas mensagens do histórico vão para o modelo |
 | `REPLY_TO_GROUPS` | `false` | Se o bot responde em grupos |
 | `DEBOUNCE_SECONDS` | `1` | Espera após a última mensagem antes de responder |
-| `SYSTEM_PROMPT` | prompt em `app/config.py` | Instruções do atendente |
+| `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` | (vazio) | Cliente OAuth do Google. Sem eles, as tools ficam desligadas |
+| `OAUTH_ADMIN_TOKEN` | (vazio) | Chave da página `/oauth/google/start`. Sem ela, a página não existe |
+| `GOOGLE_TOKEN_FILE` | (vazio) | Arquivo, em volume persistente, onde o refresh token é salvo |
+| `GOOGLE_OAUTH_REDIRECT_URI` | derivado da requisição | URI de callback cadastrado no Google |
+| `GOOGLE_REFRESH_TOKEN` | (vazio) | Alternativa ao arquivo: refresh token fixo |
+| `GOOGLE_CALENDAR_ID` | `primary` | Agenda onde os eventos são criados |
+| `CALENDAR_EVENT_LOCATION` | (vazio) | Campo "local" dos eventos |
+| `PROMPT_FILE` | `prompts/clinica.prompt` | Arquivo `.prompt` usado (define modelo, effort e instruções) |
 
 ## Limitações atuais
 
 - O histórico fica em memória (`InMemorySaver`) e se perde quando o servidor reinicia.
 - A deduplicação e os locks também ficam em memória, o que pressupõe um único processo.
+- Uma única agenda para todas as especialidades.
 - O bot só entende texto. Áudio, imagem e documentos sem legenda são ignorados.

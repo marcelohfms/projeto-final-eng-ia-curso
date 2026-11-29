@@ -28,6 +28,8 @@ class Bot:
         self._dedup_size = dedup_size
         # Textos aguardando o fim do debounce, por chat.
         self._buffers: defaultdict[str, list[str]] = defaultdict(list)
+        # Nome mais recente do contato, por chat (vai para o prompt).
+        self._contact_names: dict[str, str] = {}
         # Incrementa a cada mensagem; quem acorda do debounce com geração antiga desiste.
         self._generation: defaultdict[str, int] = defaultdict(int)
         # Um lock por chat: no máximo uma execução do grafo por conversa ao mesmo tempo.
@@ -50,6 +52,8 @@ class Bot:
 
         chat_id = incoming.chat_id
         self._buffers[chat_id].append(incoming.text)
+        if incoming.sender_name:
+            self._contact_names[chat_id] = incoming.sender_name
         self._generation[chat_id] += 1
         my_generation = self._generation[chat_id]
 
@@ -63,14 +67,20 @@ class Bot:
                 return  # um ciclo anterior já levou estas mensagens
             if len(texts) > 1:
                 logger.info("Agrupando %d mensagens de %s", len(texts), chat_id)
-            await self._process(chat_id, "\n".join(texts))
+            await self._process(chat_id, "\n".join(texts), self._contact_names.get(chat_id, ""))
 
-    async def _process(self, chat_id: str, text: str) -> None:
+    async def _process(self, chat_id: str, text: str, contact_name: str) -> None:
         await self._set_presence(chat_id, "composing")
         try:
             result = await self._graph.ainvoke(
-                {"chat_id": chat_id, "messages": [HumanMessage(content=text)], "reply": ""},
-                {"configurable": {"thread_id": chat_id}},
+                {
+                    "chat_id": chat_id,
+                    "contact_name": contact_name,
+                    "messages": [HumanMessage(content=text)],
+                    "reply": "",
+                },
+                # recursion_limit: teto de passos do grafo por turno (cada ida às tools gasta 2).
+                {"configurable": {"thread_id": chat_id}, "recursion_limit": 20},
             )
         except Exception:
             logger.exception("Falha ao processar mensagem de %s", chat_id)

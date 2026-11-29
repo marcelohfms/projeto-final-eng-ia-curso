@@ -1,26 +1,35 @@
-"""Grafo LangGraph do atendimento: gera a resposta com o LLM e envia pelo WhatsApp.
+"""Grafo LangGraph do atendimento, com tools de agendamento.
 
-    START -> generate_reply -> (tem resposta?) -> send_reply -> END
-                                     └─ não ──────────────────> END
+    START -> agent -> (pediu tool?) ── sim ──> tools -> agent
+                       │
+                       ├─ resposta final ──> send_reply -> END
+                       └─ resposta vazia ──> END
 
-O histórico de cada conversa fica no checkpointer, com thread_id = chatid do WhatsApp.
-O estado usa MessagesState (reducer add_messages); mensagens além de `history_limit`
-são apagadas do checkpoint com RemoveMessage, então o histórico salvo não cresce sem limite.
+O prompt (modelo, effort e mensagens iniciais) vem de um arquivo .prompt no formato Dotprompt,
+renderizado a cada turno com a data de hoje, o nome do contato e se a agenda está disponível.
+
+O histórico de cada conversa fica no checkpointer (thread_id = chatid do WhatsApp), no formato
+MessagesState. Ao fim de cada turno:
+- mensagens além de `history_limit` são apagadas com RemoveMessage;
+- os blocos de thinking das mensagens do turno são removidos. Dentro do turno eles precisam
+  voltar intactos ao Claude (loop de tools), mas no Haiku 5.5 reenviar thinking depois que o
+  histórico anterior mudou (a janela deslizante) retorna 400.
 """
 
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import (
-    AnyMessage,
-    HumanMessage,
-    RemoveMessage,
-    SystemMessage,
-)
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage
+from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
 
 from app.llm import to_reply_message
+from app.prompts import PromptFile, today_pt_br
+
+THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
 
 
 class MessageSender(Protocol):
@@ -29,50 +38,96 @@ class MessageSender(Protocol):
 
 class ChatState(MessagesState):
     chat_id: str
+    contact_name: str
     reply: str
 
 
 def window_start(messages: list[AnyMessage], limit: int) -> int:
-    """Índice onde começa a janela das últimas `limit` mensagens, sempre numa mensagem do usuário."""
+    """Índice onde começa a janela das últimas `limit` mensagens.
+
+    Sempre começa numa mensagem do usuário e nunca depois da última delas, para que a
+    conversa enviada ao modelo comece pelo usuário e não corte um ciclo de tool ao meio.
+    """
+    human_indexes = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    if not human_indexes:
+        return 0
     start = max(0, len(messages) - limit) if limit > 0 else 0
-    while start < len(messages) and not isinstance(messages[start], HumanMessage):
-        start += 1
-    return start
+    return next((i for i in human_indexes if i >= start), human_indexes[-1])
+
+
+def has_thinking(message: AnyMessage) -> bool:
+    return isinstance(message, AIMessage) and isinstance(message.content, list) and any(
+        isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES for block in message.content
+    )
+
+
+def without_thinking(message: AIMessage) -> AIMessage:
+    """Mesma mensagem (mesmo id, mesmas tool calls), sem os blocos de thinking."""
+    content = [b for b in message.content if not (isinstance(b, dict) and b.get("type") in THINKING_BLOCK_TYPES)]
+    return message.model_copy(update={"content": content})
 
 
 def build_graph(
     model: BaseChatModel,
     sender: MessageSender,
     *,
-    system_prompt: str,
+    prompt: PromptFile,
+    tools: Sequence[BaseTool] = (),
+    scheduling_available: Callable[[], bool] | None = None,
     history_limit: int = 20,
     checkpointer: BaseCheckpointSaver | None = None,
 ):
-    async def generate_reply(state: ChatState) -> dict:
-        messages = state["messages"]
-        history = messages[window_start(messages, history_limit) :]
-        response = await model.ainvoke([SystemMessage(content=system_prompt), *history])
-        reply = to_reply_message(response)
+    """`scheduling_available` diz, a cada turno, se as tools podem ser usadas (ex.: agenda conectada)."""
+    model_with_tools = model.bind_tools(list(tools)) if tools else model
+    available = scheduling_available or (lambda: True)
 
+    async def agent(state: ChatState) -> dict:
+        use_tools = bool(tools) and available()
+        variables: dict = {"today": today_pt_br(), "scheduling_enabled": use_tools}
+        if state.get("contact_name"):
+            variables["contact_name"] = state["contact_name"]
+        prompt_messages = await prompt.render(variables)
+
+        # O histórico já chega podado ao fim de cada turno; não cortamos no meio do turno,
+        # senão os blocos de thinking do loop de tools seriam reenviados com outro histórico.
+        messages = state["messages"]
+        llm = model_with_tools if use_tools else model
+        response = await llm.ainvoke([*prompt_messages, *messages])
+
+        if getattr(response, "tool_calls", None):
+            return {"messages": [response]}
+
+        reply = to_reply_message(response)
         new_messages = [reply] if reply.text else []
-        # Poda o checkpoint para a mesma janela que o modelo vê na próxima rodada.
-        cut = window_start([*messages, *new_messages], history_limit)
+        everything = [*messages, *new_messages]
+        cut = window_start(everything, history_limit)
         removals = [RemoveMessage(id=m.id) for m in messages[:cut]]
-        return {"messages": [*removals, *new_messages], "reply": reply.text}
+        cleaned = [without_thinking(m) for m in messages[cut:] if has_thinking(m)]
+        return {"messages": [*removals, *cleaned, *new_messages], "reply": reply.text}
 
     async def send_reply(state: ChatState) -> dict:
         await sender.send_text(state["chat_id"], state["reply"])
         return {}
 
-    def route_after_generate(state: ChatState) -> str:
+    def route_after_agent(state: ChatState) -> str:
+        last = state["messages"][-1] if state["messages"] else None
+        if isinstance(last, AIMessage) and last.tool_calls and tools:
+            return "tools"
         return "send_reply" if state.get("reply") else END
 
-    return (
+    builder = (
         StateGraph(ChatState)
-        .add_node("generate_reply", generate_reply)
+        .add_node("agent", agent)
         .add_node("send_reply", send_reply)
-        .add_edge(START, "generate_reply")
-        .add_conditional_edges("generate_reply", route_after_generate, ["send_reply", END])
+        .add_edge(START, "agent")
         .add_edge("send_reply", END)
-        .compile(checkpointer=checkpointer)
     )
+    destinations = ["send_reply", END]
+    if tools:
+        # handle_tool_errors=True: falhas inesperadas (ex.: API do Google fora) voltam ao modelo
+        # como texto, e ele explica ao paciente em vez de o turno inteiro quebrar.
+        builder.add_node("tools", ToolNode(list(tools), handle_tool_errors=True))
+        builder.add_edge("tools", "agent")
+        destinations.append("tools")
+    builder.add_conditional_edges("agent", route_after_agent, destinations)
+    return builder.compile(checkpointer=checkpointer)

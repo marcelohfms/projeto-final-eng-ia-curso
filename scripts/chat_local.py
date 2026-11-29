@@ -1,8 +1,10 @@
 """Conversa com o bot no terminal, usando o mesmo grafo e o Claude de verdade, sem WhatsApp.
 
-Uso: uv run python -m scripts.chat_local   (precisa só de ANTHROPIC_API_KEY)
+Uso: uv run python -m scripts.chat_local [arquivo.prompt] [--nome "Nome do contato"]
+(precisa só de ANTHROPIC_API_KEY; sem arquivo, usa PROMPT_FILE ou prompts/clinica.prompt)
 """
 
+import argparse
 import asyncio
 import os
 
@@ -10,9 +12,11 @@ from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
-from app.config import DEFAULT_SYSTEM_PROMPT
+from app.config import build_calendar, calendar_settings_from_env
 from app.graph import build_graph
 from app.llm import build_chat_model
+from app.prompts import DEFAULT_PROMPT_FILE, PromptFile
+from app.scheduling import build_scheduling_tools
 
 
 class TerminalSender:
@@ -21,18 +25,30 @@ class TerminalSender:
 
 
 async def main() -> None:
-    model = build_chat_model(
-        model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5"),
-        effort=os.getenv("ANTHROPIC_EFFORT", "low"),
-    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument("prompt_file", nargs="?", default=os.getenv("PROMPT_FILE") or str(DEFAULT_PROMPT_FILE))
+    parser.add_argument("--nome", default="", help="nome do contato, como viria do WhatsApp")
+    parser.add_argument("--chat-id", default="terminal@local", help="identificador do contato (dono dos agendamentos)")
+    args = parser.parse_args()
+
+    prompt = PromptFile.load(args.prompt_file)
+    print(f"Prompt {prompt.name}: modelo={prompt.model} effort={prompt.effort}")
+    model = build_chat_model(model=prompt.model, effort=prompt.effort, max_tokens=prompt.max_tokens)
+    # Com GOOGLE_* no .env, as tools usam a agenda de verdade (cuidado: cria eventos reais).
+    settings = calendar_settings_from_env()
+    calendar = build_calendar(settings)
+    connected = calendar is not None and calendar.connected
+    tools = build_scheduling_tools(calendar, event_location=settings.calendar_event_location) if connected else []
+    print(f"Tools de agendamento: {'ativas' if tools else 'desligadas (agenda Google não conectada)'}")
     graph = build_graph(
         model,
         TerminalSender(),
-        system_prompt=os.getenv("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT,
+        prompt=prompt,
+        tools=tools,
         history_limit=int(os.getenv("HISTORY_LIMIT", "20")),
         checkpointer=InMemorySaver(),
     )
-    config = {"configurable": {"thread_id": "terminal"}}
+    config = {"configurable": {"thread_id": args.chat_id}, "recursion_limit": 20}
 
     print("Digite sua mensagem (Ctrl+C para sair).")
     while True:
@@ -42,7 +58,10 @@ async def main() -> None:
             print()
             break
         if text:
-            await graph.ainvoke({"chat_id": "terminal", "messages": [HumanMessage(content=text)], "reply": ""}, config)
+            await graph.ainvoke(
+                {"chat_id": args.chat_id, "contact_name": args.nome, "messages": [HumanMessage(content=text)], "reply": ""},
+                config,
+            )
 
 
 if __name__ == "__main__":

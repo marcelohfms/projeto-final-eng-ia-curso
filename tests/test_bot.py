@@ -11,10 +11,21 @@ from app.config import Settings
 from app.graph import build_graph, window_start
 from app.llm import REFUSAL_FALLBACK
 from app.main import create_app
+from app.prompts import PromptFile
 from app.webhook import IncomingMessage, parse_incoming
 
 TOKEN = "tok-123"
 SYSTEM = "prompt de sistema"
+TEST_PROMPT = PromptFile.from_source(
+    """---
+model: anthropic/claude-haiku-5-5
+config:
+  effort: low
+---
+{{role "system"}}
+prompt de sistema{{#if contact_name}} para {{contact_name}}{{/if}}
+"""
+)
 
 
 def payload(**message_overrides) -> dict:
@@ -68,7 +79,7 @@ class FakeWhatsApp:
 
 
 def graph_for(model, wa, **kwargs):
-    return build_graph(model, wa, system_prompt=SYSTEM, checkpointer=InMemorySaver(), **kwargs)
+    return build_graph(model, wa, prompt=TEST_PROMPT, checkpointer=InMemorySaver(), **kwargs)
 
 
 async def run(graph, chat: str, text: str) -> dict:
@@ -282,9 +293,7 @@ def make_client() -> tuple[TestClient, FakeWhatsApp]:
     settings = Settings(
         uazapi_base_url="http://x",
         uazapi_token=TOKEN,
-        anthropic_model="claude-haiku-5-5",
-        anthropic_effort="low",
-        system_prompt=SYSTEM,
+        prompt_file="prompts/clinica.prompt",
         history_limit=20,
         reply_to_groups=False,
         debounce_seconds=0,
@@ -314,3 +323,10 @@ def test_webhook_ignores_own_messages():
         r = client.post("/webhook", json=payload(fromMe=True))
     assert r.json() == {"status": "ignored"}
     assert wa.sent == []
+
+
+async def test_contact_name_reaches_prompt():
+    model = FakeModel(["oi"])
+    bot, _ = make_bot(model, debounce=0)
+    await bot.handle(IncomingMessage(chat_id="c", message_id="X", text="olá", sender_name="Ana"))
+    assert simplify(model.calls[0])[0] == ("system", "prompt de sistema para Ana")

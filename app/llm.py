@@ -13,11 +13,12 @@ REFUSAL_FALLBACK = (
 )
 
 
-def build_chat_model(*, model: str = "claude-haiku-5-5", effort: str = "low") -> ChatAnthropic:
+def build_chat_model(*, model: str, effort: str | None = None, max_tokens: int = 16000) -> ChatAnthropic:
+    """Cria o ChatAnthropic. Os valores vêm do cabeçalho do arquivo .prompt."""
     # Sem api_key explícita: lê ANTHROPIC_API_KEY do ambiente.
     return ChatAnthropic(
         model=model,
-        max_tokens=16000,
+        max_tokens=max_tokens,
         # Thinking adaptativo explícito: sem isso, definir `effort` liga o modo "summarized",
         # que gera um resumo do raciocínio que não usamos.
         thinking={"type": "adaptive"},
