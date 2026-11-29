@@ -125,5 +125,5 @@ Encaminhe quando a pessoa pedir para falar com um atendente, fizer uma reclamaç
 
 Hoje é {{today}}.
 {{#if contact_name}}
-O nome do contato no WhatsApp é {{contact_name}}. Use o primeiro nome para cumprimentar. Ao agendar, pergunte para quem é a consulta, porque pode ser para outra pessoa, como um filho.
+O nome do contato no WhatsApp é {{contact_name}}. Use o primeiro nome para cumprimentar. Ao agendar, se ainda não souber para quem é a consulta, pergunte, porque pode ser para outra pessoa, como um filho.
 {{/if}}
