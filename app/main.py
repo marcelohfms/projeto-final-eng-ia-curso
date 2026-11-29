@@ -13,10 +13,12 @@ from app.agent.graph import build_graph
 from app.agent.llm import build_chat_model
 from app.agent.prompts import PromptFile
 from app.agent.tools.scheduling import build_scheduling_tools
+from app.api import dashboard as dashboard_routes
 from app.api import oauth as oauth_routes
 from app.api import webhook as webhook_routes
 from app.config import Settings, build_calendar, get_settings
 from app.db.clinic import PostgresClinicRepository
+from app.db.dashboard import CachedDashboard, PostgresDashboard
 from app.db.migrations import apply_migrations
 from app.db.pool import build_checkpointer, open_pool
 from app.integrations.google.calendar import GoogleCalendarClient
@@ -73,6 +75,7 @@ def create_app(
     *,
     calendar: GoogleCalendarClient | None = None,
     oauth: GoogleOAuth | None = None,
+    dashboard: CachedDashboard | None = None,
 ) -> FastAPI:
     """Os parâmetros permitem injetar dependências nos testes; em produção, tudo vem do ambiente."""
 
@@ -94,6 +97,7 @@ def create_app(
         try:
             checkpointer, clinic, prune = InMemorySaver(), None, None
             app.state.database = "disabled"
+            app.state.dashboard = dashboard
             if current.database_url:
                 try:
                     pool = await open_pool(current.database_url, open_timeout=current.database_open_timeout)
@@ -106,6 +110,7 @@ def create_app(
                 clinic = PostgresClinicRepository(pool)
                 prune = lambda chat_id: saver.aprune([chat_id], strategy="keep_latest")  # noqa: E731
                 app.state.database = "connected"
+                app.state.dashboard = dashboard or CachedDashboard(PostgresDashboard(pool))
                 logger.info("Banco conectado: histórico e cadastro no Postgres")
             else:
                 logger.warning("DATABASE_URL não configurado: histórico em memória e sem cadastro de pacientes")
@@ -147,6 +152,7 @@ def create_app(
 
     app.include_router(webhook_routes.router)
     app.include_router(oauth_routes.router)
+    app.include_router(dashboard_routes.router)
     return app
 
 
