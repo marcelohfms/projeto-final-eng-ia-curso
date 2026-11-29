@@ -31,8 +31,9 @@ WhatsApp ──► UAZAPI ──POST /webhook──► FastAPI
 | `consultar_agendamentos` | Lista as próximas consultas do contato. É usada para achar o evento antes de remarcar ou cancelar. |
 | `reagendar_consulta` | Muda o horário de um evento existente e avisa os convidados. |
 | `cancelar_consulta` | Remove o evento e avisa os convidados. |
+| `dados_paciente` | Devolve o cadastro (convênio, e-mail e consultas) de um paciente já atendido pelo número do contato. Só existe junto com as tools de agenda e exige o banco. |
 
-Regras da agenda, em [app/scheduling.py](app/scheduling.py):
+Regras da agenda, em [app/scheduling/rules.py](app/scheduling/rules.py):
 - Atendimento de segunda a sexta, das 9h às 18h, em blocos de 1 hora (o último começa às 17h).
 - A manhã vai até as 12h.
 - É preciso marcar com pelo menos 1 hora de antecedência.
@@ -67,28 +68,63 @@ Segurança:
 
 **Alternativa local:** `uv run python -m scripts.google_auth client_secret.json` faz o mesmo fluxo com o redirect `http://localhost:8080/` e grava o token no `.env`.
 
+## Banco de dados (Supabase)
+
+Com `DATABASE_URL` definida, o histórico das conversas vai para o Postgres (checkpointer do LangGraph, schema `langgraph`) e o bot lembra dos pacientes de cada número (schema `clinica`). Sem ela, o app roda como antes, com `InMemorySaver` e sem memória de paciente. Com ela definida e o banco inacessível, o app não sobe.
+
+1. No painel do Supabase, abra o projeto → **Connect** → **Session pooler** e copie a connection string, na porta 5432: `postgresql://postgres.<ref>:<senha>@aws-0-<região>.pooler.supabase.com:5432/postgres`.
+2. No Easypanel, em **Environment**, cadastre `DATABASE_URL` com essa string e faça o **Deploy**.
+3. As migrações de `db/migrations/` rodam sozinhas na subida do app.
+
+O prompt recebe só os primeiros nomes dos pacientes do número. Convênio, e-mail, especialidade e datas só chegam ao modelo pela tool `dados_paciente`.
+
+Views de relatório, no schema `clinica` (para consultar no SQL Editor ou em uma ferramenta de BI):
+- `relatorio_consultas`
+- `relatorio_consultas_por_dia`
+- `relatorio_movimentacoes_por_dia`
+- `relatorio_pacientes`
+- `relatorio_contatos`
+
+Para rodar os testes de banco (`tests/db`) localmente, suba um Postgres com Docker:
+
+```bash
+docker run -d --name pg-teste -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgres:17
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5433/postgres uv run pytest tests/db
+```
+
 ## Estrutura
 
-| Arquivo | Função |
-|---|---|
-| `app/main.py` | FastAPI: `POST /webhook`, `GET /health` e rotas OAuth do Google |
-| `app/webhook.py` | Lê o payload do evento `messages` e aplica os filtros |
-| `app/bot.py` | Deduplicação, debounce, lock por conversa, presença "digitando" e mensagem de erro |
-| `app/graph.py` | Grafo LangGraph (estado, nós e arestas) |
-| `app/llm.py` | Configuração do `ChatAnthropic` e normalização da resposta (texto, recusa) |
-| `app/scheduling.py` | Regras de horário e as 5 tools de agendamento |
-| `app/google_oauth.py` | Fluxo OAuth do app (`/oauth/google/start` e `/callback`, PKCE) e armazenamento do token |
-| `app/google_calendar.py` | Cliente da Google Calendar API (OAuth com refresh token) |
-| `app/uazapi.py` | Cliente da UAZAPI (`/send/text`, `/message/presence`, `/webhook`) |
-| `app/config.py` | Variáveis de ambiente |
-| `app/prompts.py` | Carrega e renderiza arquivos `.prompt` (Dotprompt) |
-| `prompts/clinica.prompt` | Prompt da Clínica Aurora, uma clínica fictícia (padrão) |
-| `prompts/atendimento.prompt` | Prompt genérico de atendimento |
-| `scripts/chat_local.py` | Conversa com o bot no terminal, sem WhatsApp |
-| `scripts/configure_webhook.py` | Configura o webhook da instância na UAZAPI |
-| `scripts/google_auth.py` | Autoriza o acesso ao Google Calendar e grava o refresh token no `.env` |
-| `Dockerfile` | Imagem de produção (uv, Python 3.13, usuário sem root) |
-| `.github/workflows/deploy.yml` | Roda os testes e dispara o deploy no Easypanel a cada push na `main` |
+```
+app/
+├── main.py                  # monta o FastAPI: cria as dependências e registra as rotas
+├── config.py                # variáveis de ambiente
+├── api/                     # rotas HTTP (finas: validam e delegam)
+│   ├── webhook.py           # POST /webhook da UAZAPI
+│   └── oauth.py             # /oauth/google/start e /oauth/google/callback
+├── whatsapp/                # canal WhatsApp (UAZAPI)
+│   ├── client.py            # cliente da UAZAPI (/send/text, /message/presence, /webhook)
+│   ├── payload.py           # lê o evento `messages` e aplica os filtros
+│   └── inbox.py             # deduplicação, debounce, lock por conversa, "digitando…"
+├── agent/                   # LangGraph + Claude
+│   ├── graph.py             # grafo (agent ⇄ tools → send_reply), poda do histórico
+│   ├── llm.py               # ChatAnthropic e normalização da resposta (texto, recusa)
+│   ├── prompts.py           # carrega e renderiza arquivos .prompt (Dotprompt)
+│   └── tools/
+│       └── scheduling.py    # as tools de agendamento e `dados_paciente`
+├── db/                      # Postgres (Supabase): pool, repositório de pacientes e migrações
+├── scheduling/
+│   └── rules.py             # regras da agenda, sem I/O: horários, turnos, sorteio
+└── integrations/google/
+    ├── calendar.py          # cliente da Google Calendar API (refresh token)
+    └── oauth.py             # fluxo OAuth (PKCE) e armazenamento do token
+
+db/migrations/               # SQL das tabelas (schema clinica) e das views de relatório
+prompts/                     # clinica.prompt (padrão, clínica fictícia) e atendimento.prompt
+scripts/                     # chat_local, configure_webhook, google_auth
+tests/                       # espelha app/; fakes compartilhados em tests/fakes.py
+Dockerfile                   # imagem de produção (uv, Python 3.13, sem root, volume /data)
+.github/workflows/deploy.yml # testes + deploy no Easypanel a cada push na main
+```
 
 ## Como rodar
 
@@ -184,11 +220,12 @@ A **Clínica Aurora** é fictícia. Nomes, endereço, valores, convênios e regr
 | `GOOGLE_REFRESH_TOKEN` | (vazio) | Alternativa ao arquivo: refresh token fixo |
 | `GOOGLE_CALENDAR_ID` | `primary` | Agenda onde os eventos são criados |
 | `CALENDAR_EVENT_LOCATION` | (vazio) | Campo "local" dos eventos |
+| `DATABASE_URL` | (vazio) | Connection string do Session pooler do Supabase (porta 5432). Sem ela, o bot roda sem banco |
 | `PROMPT_FILE` | `prompts/clinica.prompt` | Arquivo `.prompt` usado (define modelo, effort e instruções) |
 
 ## Limitações atuais
 
-- O histórico fica em memória (`InMemorySaver`) e se perde quando o servidor reinicia.
+- Sem `DATABASE_URL`, o histórico fica em memória (`InMemorySaver`) e se perde quando o servidor reinicia.
 - A deduplicação e os locks também ficam em memória, o que pressupõe um único processo.
 - Uma única agenda para todas as especialidades.
 - O bot só entende texto. Áudio, imagem e documentos sem legenda são ignorados.

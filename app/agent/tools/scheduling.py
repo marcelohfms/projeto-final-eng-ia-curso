@@ -1,41 +1,44 @@
-"""Regras de agenda da clínica e tools de agendamento usadas pelo LLM.
-
-Regras:
-- Atendimento de segunda a sexta, das 9h às 18h, em blocos de 1 hora (início às 9h, ..., 17h).
-- Manhã: blocos que começam antes das 12h. Tarde: blocos a partir das 12h.
-- A busca sugere sempre 3 horários livres aleatórios. Com turno definido, os 3 são do turno;
-  sem preferência, são 2 de manhã e 1 à tarde ou 1 de manhã e 2 à tarde (sorteado).
+"""Tools de agendamento expostas ao LLM, sobre as regras de `app.scheduling.rules`.
 
 Toda tool que mexe em agendamentos recebe o `chat_id` da conversa pelo estado do grafo
 (InjectedState), fora do alcance do modelo: um contato só vê e altera os próprios eventos.
 """
 
 import asyncio
+import logging
 import random
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta
 from typing import Annotated, Literal, Protocol
-from zoneinfo import ZoneInfo
 
 import httpx
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import InjectedState
 
-TZ = ZoneInfo("America/Sao_Paulo")
-OPEN_HOUR = 9
-CLOSE_HOUR = 18
-AFTERNOON_START_HOUR = 12
-SLOT_DURATION = timedelta(hours=1)
-MIN_LEAD_TIME = timedelta(hours=1)  # antecedência mínima para marcar
-SEARCH_BUSINESS_DAYS = 5  # sem data definida, procura nos próximos 5 dias úteis
-SUGGESTIONS = 3
+from app.db.clinic import BookingRecord, ClinicRepository
+from app.scheduling.rules import (
+    MIN_LEAD_TIME,
+    SLOT_DURATION,
+    TZ,
+    Turno,
+    busy_intervals,
+    describe_slot,
+    free_slots,
+    is_business_day,
+    is_free,
+    is_valid_slot,
+    parse_slot,
+    pick_slots,
+    search_days,
+    slot_id,
+)
+from app.whatsapp.payload import phone_from_chat_id
+
+logger = logging.getLogger(__name__)
+
 LOOKAHEAD_FOR_LISTING = timedelta(days=180)
 CHAT_ID_PROPERTY = "whatsapp_chat_id"
-
-Turno = Literal["manha", "tarde"]
-
-_WEEKDAYS = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -49,118 +52,10 @@ class CalendarGateway(Protocol):
     async def delete_event(self, event_id: str, *, send_updates: str) -> None: ...
 
 
-# --- regras de horário (funções puras) ---------------------------------------
-
-
-def is_business_day(day: date) -> bool:
-    return day.weekday() < 5
-
-
-def day_slots(day: date) -> list[datetime]:
-    if not is_business_day(day):
-        return []
-    return [datetime.combine(day, time(hour), tzinfo=TZ) for hour in range(OPEN_HOUR, CLOSE_HOUR)]
-
-
-def is_valid_slot(start: datetime) -> bool:
-    start = start.astimezone(TZ)
-    return (
-        is_business_day(start.date())
-        and OPEN_HOUR <= start.hour < CLOSE_HOUR
-        and start.minute == 0
-        and start.second == 0
-        and start.microsecond == 0
-    )
-
-
-def is_morning(slot: datetime) -> bool:
-    return slot.astimezone(TZ).hour < AFTERNOON_START_HOUR
-
-
-def parse_slot(value: str) -> datetime:
-    """Aceita 'AAAA-MM-DDTHH:MM' (horário de São Paulo) ou ISO com fuso."""
-    parsed = datetime.fromisoformat(value.strip())
-    return parsed.replace(tzinfo=TZ) if parsed.tzinfo is None else parsed.astimezone(TZ)
-
-
-def slot_id(slot: datetime) -> str:
-    return slot.astimezone(TZ).strftime("%Y-%m-%dT%H:%M")
-
-
-def describe_slot(slot: datetime) -> str:
-    slot = slot.astimezone(TZ)
-    return f"{_WEEKDAYS[slot.weekday()]}, {slot:%d/%m} às {slot.hour}h"
-
-
-def search_days(now: datetime, day: date | None = None) -> list[date]:
-    """Dias a pesquisar: o dia pedido, ou os próximos dias úteis a partir de hoje."""
-    if day is not None:
-        return [day]
-    days: list[date] = []
-    current = now.astimezone(TZ).date()
-    while len(days) < SEARCH_BUSINESS_DAYS:
-        if is_business_day(current):
-            days.append(current)
-        current += timedelta(days=1)
-    return days
-
-
-def busy_intervals(events: list[dict], *, ignore_event_id: str | None = None) -> list[tuple[datetime, datetime]]:
-    intervals = []
-    for event in events:
-        if event.get("status") == "cancelled" or event.get("transparency") == "transparent":
-            continue
-        if ignore_event_id and event.get("id") == ignore_event_id:
-            continue
-        start, end = event.get("start", {}), event.get("end", {})
-        if "dateTime" in start:
-            intervals.append((datetime.fromisoformat(start["dateTime"]), datetime.fromisoformat(end["dateTime"])))
-        elif "date" in start:  # evento de dia inteiro marcado como ocupado
-            first = datetime.combine(date.fromisoformat(start["date"]), time(0), tzinfo=TZ)
-            last = datetime.combine(date.fromisoformat(end["date"]), time(0), tzinfo=TZ)
-            intervals.append((first, last))
-    return intervals
-
-
-def is_free(slot: datetime, busy: list[tuple[datetime, datetime]]) -> bool:
-    end = slot + SLOT_DURATION
-    return all(not (slot < busy_end and busy_start < end) for busy_start, busy_end in busy)
-
-
-def free_slots(days: list[date], busy: list[tuple[datetime, datetime]], now: datetime) -> list[datetime]:
-    earliest = now + MIN_LEAD_TIME
-    return [slot for day in days for slot in day_slots(day) if slot >= earliest and is_free(slot, busy)]
-
-
-def pick_slots(free: list[datetime], turno: Turno | None, rng: random.Random) -> list[datetime]:
-    """Sorteia até 3 horários seguindo a regra de turno."""
-    morning = [s for s in free if is_morning(s)]
-    afternoon = [s for s in free if not is_morning(s)]
-
-    if turno == "manha":
-        chosen = rng.sample(morning, min(SUGGESTIONS, len(morning)))
-    elif turno == "tarde":
-        chosen = rng.sample(afternoon, min(SUGGESTIONS, len(afternoon)))
-    else:
-        n_morning, n_afternoon = rng.choice([(2, 1), (1, 2)])
-        # Se um turno não tiver horários suficientes, completa com o outro.
-        n_morning = min(n_morning, len(morning))
-        n_afternoon = min(SUGGESTIONS - n_morning, len(afternoon))
-        n_morning = min(SUGGESTIONS - n_afternoon, len(morning))
-        chosen = rng.sample(morning, n_morning) + rng.sample(afternoon, n_afternoon)
-    return sorted(chosen)
-
-
-def whatsapp_number(chat_id: str) -> str:
-    return chat_id.split("@", 1)[0]
-
-
-# --- tools ---------------------------------------------------------------------
-
-
 def build_scheduling_tools(
     calendar: CalendarGateway,
     *,
+    clinic: ClinicRepository | None = None,
     rng: random.Random | None = None,
     clock: Callable[[], datetime] | None = None,
     event_location: str = "",
@@ -169,6 +64,13 @@ def build_scheduling_tools(
     clock = clock or (lambda: datetime.now(TZ))
     # Serializa marcações e remarcações: evita dois contatos pegarem o mesmo horário ao mesmo tempo.
     booking_lock = asyncio.Lock()
+
+    async def _record(action: str, call: Awaitable, *, evento_id: str, chat_id: str) -> None:
+        """Grava no banco depois da agenda; uma falha é só logada e nunca muda o que a tool devolve."""
+        try:
+            await call
+        except Exception:
+            logger.exception("Falha ao gravar %s no banco (evento_id=%s chat_id=%s)", action, evento_id, chat_id)
 
     async def _busy_for(day: date, *, ignore_event_id: str | None = None) -> list[tuple[datetime, datetime]]:
         start = datetime.combine(day, time(0), tzinfo=TZ)
@@ -240,6 +142,7 @@ def build_scheduling_tools(
         convenio: str,
         tipo_consulta: Literal["primeira consulta", "retorno"],
         chat_id: Annotated[str, InjectedState("chat_id")],
+        contact_name: Annotated[str, InjectedState("contact_name")],
         email: str | None = None,
     ) -> str:
         """Agenda a consulta criando o evento na agenda da clínica.
@@ -272,7 +175,7 @@ def build_scheduling_tools(
                         f"Especialidade: {especialidade}",
                         f"Convênio: {convenio}",
                         f"Tipo: {tipo_consulta}",
-                        f"WhatsApp: {whatsapp_number(chat_id)}",
+                        f"WhatsApp: {phone_from_chat_id(chat_id)}",
                         "Agendado pelo assistente virtual no WhatsApp.",
                     ]
                 ),
@@ -285,6 +188,27 @@ def build_scheduling_tools(
             if email:
                 body["attendees"] = [{"email": email.strip()}]
             event = await calendar.create_event(body, send_updates="all" if email else "none")
+
+        if clinic:
+            await _record(
+                "agendamento",
+                clinic.record_booking(
+                    BookingRecord(
+                        chat_id=chat_id,
+                        contact_name=contact_name,
+                        nome_paciente=nome_paciente,
+                        convenio=convenio,
+                        email=email.strip() if email else None,
+                        evento_id=event["id"],
+                        especialidade=especialidade,
+                        tipo_consulta=tipo_consulta,
+                        inicio=slot,
+                        fim=slot + SLOT_DURATION,
+                    )
+                ),
+                evento_id=event["id"],
+                chat_id=chat_id,
+            )
 
         invite = " Convite enviado por e-mail." if email else ""
         return f"Consulta agendada para {describe_slot(slot)} (id={event['id']}).{invite}"
@@ -334,6 +258,13 @@ def build_scheduling_tools(
                 },
                 send_updates="all",
             )
+        if clinic:
+            await _record(
+                "remarcação",
+                clinic.record_reschedule(evento_id, slot, slot + SLOT_DURATION),
+                evento_id=evento_id,
+                chat_id=chat_id,
+            )
         return f"Consulta remarcada para {describe_slot(slot)}."
 
     @tool
@@ -347,7 +278,40 @@ def build_scheduling_tools(
         if event is None:
             return "Consulta não encontrada para este contato. Use consultar_agendamentos."
         await calendar.delete_event(evento_id, send_updates="all")
+        if clinic:
+            await _record("cancelamento", clinic.record_cancellation(evento_id), evento_id=evento_id, chat_id=chat_id)
         when = describe_slot(datetime.fromisoformat(event["start"]["dateTime"]))
         return f"Consulta de {when} cancelada."
 
-    return [buscar_horarios, agendar_consulta, consultar_agendamentos, reagendar_consulta, cancelar_consulta]
+    tools = [buscar_horarios, agendar_consulta, consultar_agendamentos, reagendar_consulta, cancelar_consulta]
+    if clinic is None:
+        return tools
+
+    @tool
+    async def dados_paciente(nome: str, chat_id: Annotated[str, InjectedState("chat_id")]) -> str:
+        """Consulta o cadastro de um paciente deste contato (convênio, e-mail e última consulta).
+
+        Só chame depois que a pessoa indicou para qual paciente é o atendimento.
+
+        Args:
+            nome: nome do paciente, como a pessoa informou (primeiro nome ou nome completo).
+        """
+        try:
+            paciente = await clinic.patient_details(chat_id, nome)
+        except Exception:
+            logger.exception("Falha ao consultar o cadastro do paciente", extra={"chat_id": chat_id})
+            return "Não consegui consultar o cadastro agora; pergunte os dados ao paciente."
+        if paciente is None:
+            return "Paciente não encontrado para este número; confirme o nome completo ou trate como paciente novo."
+        if paciente.ultima_consulta is None:
+            ultima = "nenhuma"
+        else:
+            ultima = f"{paciente.ultima_especialidade} em {describe_slot(paciente.ultima_consulta)}"
+        return (
+            f"Cadastro de {paciente.nome}:\n"
+            f"- Convênio: {paciente.convenio or 'não informado'}\n"
+            f"- E-mail: {paciente.email or 'não informado'}\n"
+            f"- Última consulta: {ultima}"
+        )
+
+    return [*tools, dados_paciente]

@@ -24,7 +24,7 @@ from pathlib import Path
 from dotenv import set_key
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-from app.google_calendar import SCOPES
+from app.integrations.google.calendar import SCOPES
 
 REDIRECT_PORT = 8080  # gera o redirect http://localhost:8080/
 

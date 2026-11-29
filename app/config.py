@@ -8,9 +8,9 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
-from app.google_calendar import GoogleCalendarClient
-from app.google_oauth import TokenStore
-from app.prompts import DEFAULT_PROMPT_FILE
+from app.agent.prompts import DEFAULT_PROMPT_FILE
+from app.integrations.google.calendar import GoogleCalendarClient
+from app.integrations.google.oauth import TokenStore
 
 load_dotenv()
 
@@ -23,6 +23,9 @@ class Settings:
     history_limit: int
     reply_to_groups: bool
     debounce_seconds: float = 1.0
+    # Postgres (Supabase, pooler em session mode). Vazio: o app roda com InMemorySaver e sem memória de paciente.
+    database_url: str = ""
+    database_open_timeout: float = 10.0  # espera máxima pela primeira conexão no startup
     # Google Calendar (OAuth). Sem client id/secret, o bot roda sem as tools de agendamento.
     google_client_id: str = ""
     google_client_secret: str = ""
@@ -59,6 +62,7 @@ def get_settings() -> Settings:
         reply_to_groups=_bool(os.getenv("REPLY_TO_GROUPS"), default=False),
         # Espera após a última mensagem do contato antes de responder, para agrupar rajadas.
         debounce_seconds=float(os.getenv("DEBOUNCE_SECONDS", "1")),
+        database_url=os.getenv("DATABASE_URL", ""),
         **_google_env(),
     )
 

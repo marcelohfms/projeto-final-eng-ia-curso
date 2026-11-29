@@ -45,3 +45,8 @@ def parse_incoming(payload: dict, *, reply_to_groups: bool = False) -> IncomingM
         text=text,
         sender_name=message.get("senderName") or "",
     )
+
+
+def phone_from_chat_id(chat_id: str) -> str:
+    """'5511999999999@s.whatsapp.net' -> '5511999999999'."""
+    return chat_id.split("@", 1)[0]

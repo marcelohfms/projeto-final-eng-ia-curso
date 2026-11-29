@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from dotpromptz import DataArgument, Dotprompt, Role
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
-PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
+PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 DEFAULT_PROMPT_FILE = PROMPTS_DIR / "clinica.prompt"
 DEFAULT_MAX_TOKENS = 16000
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}

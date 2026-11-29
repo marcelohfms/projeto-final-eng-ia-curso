@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from app.google_calendar import SCOPES, TOKEN_URL
+from app.integrations.google.calendar import SCOPES, TOKEN_URL
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 STATE_TTL_SECONDS = 600

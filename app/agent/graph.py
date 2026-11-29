@@ -1,9 +1,14 @@
 """Grafo LangGraph do atendimento, com tools de agendamento.
 
-    START -> agent -> (pediu tool?) ── sim ──> tools -> agent
+    START -> load_context -> agent -> (pediu tool?) ── sim ──> tools -> agent
                        │
                        ├─ resposta final ──> send_reply -> END
                        └─ resposta vazia ──> END
+
+O nó `load_context` roda uma vez por turno, antes do `agent`: registra o contato e carrega os
+primeiros nomes dos pacientes que esse número já trouxe. Assim o prompt do sistema fica idêntico
+em todas as chamadas do modelo dentro do turno (loop de tools), o que o thinking exige. Ele também
+descarta o que sobrou de um turno anterior que morreu no meio do loop de tools.
 
 O prompt (modelo, effort e mensagens iniciais) vem de um arquivo .prompt no formato Dotprompt,
 renderizado a cada turno com a data de hoje, o nome do contato e se a agenda está disponível.
@@ -16,20 +21,25 @@ MessagesState. Ao fim de cada turno:
   histórico anterior mudou (a janela deslizante) retorna 400.
 """
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
-from app.llm import to_reply_message
-from app.prompts import PromptFile, today_pt_br
+from app.agent.llm import to_reply_message
+from app.agent.prompts import PromptFile, today_pt_br
+from app.db.clinic import ClinicRepository
+
+logger = logging.getLogger(__name__)
 
 THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
+INTERRUPTED_TURN_NOTE = "[Registro interno: este turno foi interrompido e nenhuma resposta foi enviada ao paciente."
 
 
 class MessageSender(Protocol):
@@ -39,6 +49,7 @@ class MessageSender(Protocol):
 class ChatState(MessagesState):
     chat_id: str
     contact_name: str
+    known_patients: list[str]
     reply: str
 
 
@@ -56,15 +67,62 @@ def window_start(messages: list[AnyMessage], limit: int) -> int:
 
 
 def has_thinking(message: AnyMessage) -> bool:
-    return isinstance(message, AIMessage) and isinstance(message.content, list) and any(
-        isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES for block in message.content
+    return (
+        isinstance(message, AIMessage)
+        and isinstance(message.content, list)
+        and any(
+            isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES for block in message.content
+        )
     )
 
 
 def without_thinking(message: AIMessage) -> AIMessage:
     """Mesma mensagem (mesmo id, mesmas tool calls), sem os blocos de thinking."""
-    content = [b for b in message.content if not (isinstance(b, dict) and b.get("type") in THINKING_BLOCK_TYPES)]
+    content = [
+        b for b in message.content if not (isinstance(b, dict) and b.get("type") in THINKING_BLOCK_TYPES)
+    ]
     return message.model_copy(update={"content": content})
+
+
+def _tool_summary(call: dict, results: dict[str, ToolMessage]) -> str:
+    result = results.get(call.get("id", ""))
+    outcome = f"«{result.text}»" if result is not None else "interrompida, sem resultado"
+    return f"{call.get('name', 'ferramenta')} → {outcome}"
+
+
+def repair_previous_turn(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """Atualizações de estado que consertam turnos anteriores que não chegaram a uma resposta final.
+
+    Um turno completo termina numa resposta do modelo sem tool calls, e o fim do turno já tira o
+    thinking. Se um turno morreu no loop de tools (deploy, queda do banco, limite de passos) ou a
+    resposta final veio vazia, sobram pedidos de tool sem resposta final, às vezes com thinking:
+    reenviá-los ao Claude daria 400 em todo turno seguinte.
+
+    Cada um desses trechos, entre duas mensagens do usuário e antes da atual, vira texto no lugar:
+    o pedido de tool (mesmo id) passa a ser uma nota com as tools executadas e seus resultados, e as
+    ToolMessages saem. Assim a conversa volta a ser válida sem perder o registro do que já foi feito
+    (ex.: uma consulta marcada). Thinking que sobrar em turnos completos também é removido.
+    """
+    human_indexes = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    updates: list[AnyMessage] = []
+    for start, end in zip(human_indexes, human_indexes[1:]):
+        segment = messages[start + 1 : end]
+        last = segment[-1] if segment else None
+        finished = isinstance(last, AIMessage) and not last.tool_calls
+        used_tools = any(isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) for m in segment)
+        if not used_tools or finished:
+            updates += [without_thinking(m) for m in segment if has_thinking(m)]
+            continue
+        results = {m.tool_call_id: m for m in segment if isinstance(m, ToolMessage)}
+        for m in segment:
+            if isinstance(m, ToolMessage):
+                updates.append(RemoveMessage(id=m.id))
+            elif isinstance(m, AIMessage) and m.tool_calls:
+                calls = "; ".join(_tool_summary(c, results) for c in m.tool_calls)
+                updates.append(AIMessage(content=f"{INTERRUPTED_TURN_NOTE} Ferramentas executadas: {calls}]", id=m.id))
+            elif has_thinking(m):
+                updates.append(without_thinking(m))
+    return updates
 
 
 def build_graph(
@@ -76,16 +134,34 @@ def build_graph(
     scheduling_available: Callable[[], bool] | None = None,
     history_limit: int = 20,
     checkpointer: BaseCheckpointSaver | None = None,
+    clinic: ClinicRepository | None = None,
 ):
     """`scheduling_available` diz, a cada turno, se as tools podem ser usadas (ex.: agenda conectada)."""
     model_with_tools = model.bind_tools(list(tools)) if tools else model
     available = scheduling_available or (lambda: True)
+
+    async def load_context(state: ChatState) -> dict:
+        contact_name = state.get("contact_name", "")
+        patients: list[str] = []
+        if clinic is not None:
+            try:
+                await clinic.touch_contact(state["chat_id"], contact_name)
+                patients = await clinic.known_patients(state["chat_id"])
+            except Exception:
+                logger.exception("Falha ao carregar o contexto do contato %s", state["chat_id"])
+                patients = []
+        repairs = repair_previous_turn(state["messages"])
+        if any(isinstance(m, AIMessage) and m.text.startswith(INTERRUPTED_TURN_NOTE) for m in repairs):
+            logger.warning("Turno anterior incompleto convertido em registro em %s", state["chat_id"])
+        return {"known_patients": patients, "contact_name": contact_name, "messages": repairs}
 
     async def agent(state: ChatState) -> dict:
         use_tools = bool(tools) and available()
         variables: dict = {"today": today_pt_br(), "scheduling_enabled": use_tools}
         if state.get("contact_name"):
             variables["contact_name"] = state["contact_name"]
+        if state.get("known_patients"):
+            variables["known_patients"] = state["known_patients"]
         prompt_messages = await prompt.render(variables)
 
         # O histórico já chega podado ao fim de cada turno; não cortamos no meio do turno,
@@ -117,9 +193,11 @@ def build_graph(
 
     builder = (
         StateGraph(ChatState)
+        .add_node("load_context", load_context)
         .add_node("agent", agent)
         .add_node("send_reply", send_reply)
-        .add_edge(START, "agent")
+        .add_edge(START, "load_context")
+        .add_edge("load_context", "agent")
         .add_edge("send_reply", END)
     )
     destinations = ["send_reply", END]
