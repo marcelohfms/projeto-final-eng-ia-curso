@@ -27,6 +27,7 @@ class Settings:
     system_prompt: str
     history_limit: int
     reply_to_groups: bool
+    debounce_seconds: float = 1.0
 
 
 def _bool(value: str | None, default: bool = False) -> bool:
@@ -51,4 +52,6 @@ def get_settings() -> Settings:
         system_prompt=os.getenv("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT,
         history_limit=int(os.getenv("HISTORY_LIMIT", "20")),
         reply_to_groups=_bool(os.getenv("REPLY_TO_GROUPS"), default=False),
+        # Espera após a última mensagem do contato antes de responder, para agrupar rajadas.
+        debounce_seconds=float(os.getenv("DEBOUNCE_SECONDS", "1")),
     )

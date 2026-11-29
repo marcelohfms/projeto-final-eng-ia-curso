@@ -1,8 +1,16 @@
-"""Processa uma mensagem recebida: deduplica, serializa por conversa e executa o grafo."""
+"""Processa mensagens recebidas: deduplica, agrupa rajadas (debounce) e executa o grafo.
+
+Debounce: cada mensagem entra no buffer da conversa e espera `debounce_seconds`.
+Se outra mensagem do mesmo chat chegar nesse intervalo, só a mais recente segue;
+quando a espera termina sem novidade, todo o buffer vira um único turno do usuário.
+Mensagens que chegam enquanto o Claude ainda está respondendo entram no ciclo seguinte.
+"""
 
 import asyncio
 import logging
 from collections import OrderedDict, defaultdict
+
+from langchain_core.messages import HumanMessage
 
 from app.webhook import IncomingMessage
 
@@ -12,13 +20,17 @@ ERROR_FALLBACK = "Desculpe, tive um problema para responder agora. Pode tentar d
 
 
 class Bot:
-    def __init__(self, graph, whatsapp, *, dedup_size: int = 5000) -> None:
+    def __init__(self, graph, whatsapp, *, debounce_seconds: float = 1.0, dedup_size: int = 5000) -> None:
         self._graph = graph
         self._whatsapp = whatsapp
+        self._debounce_seconds = debounce_seconds
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._dedup_size = dedup_size
-        # Um lock por chat: mensagens seguidas da mesma pessoa são respondidas em ordem,
-        # sem duas execuções concorrentes sobre o mesmo histórico.
+        # Textos aguardando o fim do debounce, por chat.
+        self._buffers: defaultdict[str, list[str]] = defaultdict(list)
+        # Incrementa a cada mensagem; quem acorda do debounce com geração antiga desiste.
+        self._generation: defaultdict[str, int] = defaultdict(int)
+        # Um lock por chat: no máximo uma execução do grafo por conversa ao mesmo tempo.
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     def _already_seen(self, message_id: str) -> bool:
@@ -36,26 +48,44 @@ class Bot:
             logger.info("Mensagem duplicada ignorada: %s", incoming.message_id)
             return
 
-        async with self._locks[incoming.chat_id]:
-            await self._show_typing(incoming.chat_id)
-            try:
-                await self._graph.ainvoke(
-                    {
-                        "chat_id": incoming.chat_id,
-                        "messages": [{"role": "user", "content": incoming.text}],
-                        "reply": "",
-                    },
-                    {"configurable": {"thread_id": incoming.chat_id}},
-                )
-            except Exception:
-                logger.exception("Falha ao processar mensagem %s", incoming.message_id)
-                await self._send_error_fallback(incoming.chat_id)
+        chat_id = incoming.chat_id
+        self._buffers[chat_id].append(incoming.text)
+        self._generation[chat_id] += 1
+        my_generation = self._generation[chat_id]
 
-    async def _show_typing(self, chat_id: str) -> None:
+        await asyncio.sleep(self._debounce_seconds)
+        if self._generation[chat_id] != my_generation:
+            return  # chegou mensagem mais nova; ela vai processar o buffer
+
+        async with self._locks[chat_id]:
+            texts = self._buffers.pop(chat_id, [])
+            if not texts:
+                return  # um ciclo anterior já levou estas mensagens
+            if len(texts) > 1:
+                logger.info("Agrupando %d mensagens de %s", len(texts), chat_id)
+            await self._process(chat_id, "\n".join(texts))
+
+    async def _process(self, chat_id: str, text: str) -> None:
+        await self._set_presence(chat_id, "composing")
         try:
-            await self._whatsapp.send_presence(chat_id, "composing")
+            result = await self._graph.ainvoke(
+                {"chat_id": chat_id, "messages": [HumanMessage(content=text)], "reply": ""},
+                {"configurable": {"thread_id": chat_id}},
+            )
         except Exception:
-            logger.warning("Não foi possível enviar presença 'digitando'", exc_info=True)
+            logger.exception("Falha ao processar mensagem de %s", chat_id)
+            await self._send_error_fallback(chat_id)
+            return
+
+        if not result.get("reply"):
+            # Nada foi enviado, então o "digitando…" não seria cancelado sozinho.
+            await self._set_presence(chat_id, "paused")
+
+    async def _set_presence(self, chat_id: str, presence: str) -> None:
+        try:
+            await self._whatsapp.send_presence(chat_id, presence)
+        except Exception:
+            logger.warning("Não foi possível enviar presença '%s'", presence, exc_info=True)
 
     async def _send_error_fallback(self, chat_id: str) -> None:
         try:

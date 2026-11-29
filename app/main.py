@@ -13,7 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.bot import Bot
 from app.config import Settings, get_settings
 from app.graph import build_graph
-from app.llm import ClaudeChat
+from app.llm import build_chat_model
 from app.uazapi import UazapiClient
 from app.webhook import parse_incoming
 
@@ -29,14 +29,16 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
         uazapi = None
         if bot is None:
             uazapi = UazapiClient(settings.uazapi_base_url, settings.uazapi_token)
-            llm = ClaudeChat(
-                model=settings.anthropic_model,
-                system_prompt=settings.system_prompt,
-                effort=settings.anthropic_effort,
-            )
+            model = build_chat_model(model=settings.anthropic_model, effort=settings.anthropic_effort)
             # InMemorySaver: histórico some ao reiniciar. Trocar por um checkpointer persistente depois.
-            graph = build_graph(llm, uazapi, history_limit=settings.history_limit, checkpointer=InMemorySaver())
-            bot = Bot(graph, uazapi)
+            graph = build_graph(
+                model,
+                uazapi,
+                system_prompt=settings.system_prompt,
+                history_limit=settings.history_limit,
+                checkpointer=InMemorySaver(),
+            )
+            bot = Bot(graph, uazapi, debounce_seconds=settings.debounce_seconds)
         app.state.settings = settings
         app.state.bot = bot
         yield

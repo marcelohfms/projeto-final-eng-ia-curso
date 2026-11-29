@@ -1,9 +1,9 @@
-"""Chamada ao Claude (Anthropic SDK) para gerar a resposta do atendimento."""
+"""Modelo de chat (Claude via langchain-anthropic) e normalização da resposta."""
 
 import logging
 
-import anthropic
-from anthropic.types import MessageParam
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import AIMessage
 
 logger = logging.getLogger(__name__)
 
@@ -13,38 +13,31 @@ REFUSAL_FALLBACK = (
 )
 
 
-class ClaudeChat:
-    def __init__(
-        self,
-        *,
-        model: str,
-        system_prompt: str,
-        effort: str = "low",
-        client: anthropic.AsyncAnthropic | None = None,
-    ) -> None:
-        # Sem api_key explícita: o SDK lê ANTHROPIC_API_KEY (ou outro credencial configurado) do ambiente.
-        self._client = client or anthropic.AsyncAnthropic()
-        self._model = model
-        self._system_prompt = system_prompt
-        self._effort = effort
+def build_chat_model(*, model: str = "claude-haiku-5-5", effort: str = "low") -> ChatAnthropic:
+    # Sem api_key explícita: lê ANTHROPIC_API_KEY do ambiente.
+    return ChatAnthropic(
+        model=model,
+        max_tokens=16000,
+        # Thinking adaptativo explícito: sem isso, definir `effort` liga o modo "summarized",
+        # que gera um resumo do raciocínio que não usamos.
+        thinking={"type": "adaptive"},
+        effort=effort,
+        # Cache automático do prefixo (system + histórico): barateia conversas longas.
+        model_kwargs={"cache_control": {"type": "ephemeral"}},
+    )
 
-    async def reply(self, messages: list[MessageParam]) -> str:
-        response = await self._client.messages.create(
-            model=self._model,
-            max_tokens=16000,
-            system=self._system_prompt,
-            output_config={"effort": self._effort},
-            # Cache automático do prefixo (system + histórico): barateia conversas longas.
-            cache_control={"type": "ephemeral"},
-            messages=messages,
-        )
 
-        if response.stop_reason == "refusal":
-            logger.warning("Claude recusou a mensagem (stop_details=%s)", response.stop_details)
-            return REFUSAL_FALLBACK
+def to_reply_message(response: AIMessage) -> AIMessage:
+    """Converte a resposta do modelo na mensagem que vai para o histórico e para o WhatsApp.
 
-        if response.stop_reason == "max_tokens":
-            logger.warning("Resposta cortada por max_tokens")
-
-        # A resposta pode trazer blocos de thinking antes do texto; enviamos só o texto.
-        return "".join(block.text for block in response.content if block.type == "text").strip()
+    Guarda só o texto. Os blocos de thinking ficam de fora de propósito: no Haiku 5.5,
+    reenviar um bloco de thinking depois que mensagens anteriores mudaram retorna 400,
+    e o histórico aqui é uma janela deslizante (mensagens antigas são removidas).
+    """
+    stop_reason = response.response_metadata.get("stop_reason")
+    if stop_reason == "refusal":
+        logger.warning("Claude recusou a mensagem (stop_details=%s)", response.response_metadata.get("stop_details"))
+        return AIMessage(content=REFUSAL_FALLBACK)
+    if stop_reason == "max_tokens":
+        logger.warning("Resposta cortada por max_tokens")
+    return AIMessage(content=response.text.strip())

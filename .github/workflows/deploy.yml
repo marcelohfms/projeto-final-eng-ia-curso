@@ -1,0 +1,44 @@
+name: Testar e implantar no Easypanel
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-easypanel
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Instalar dependências
+        run: uv sync --frozen
+
+      - name: Rodar testes
+        run: uv run pytest -q
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Disparar deploy no Easypanel
+        env:
+          EASYPANEL_DEPLOY_URL: ${{ secrets.EASYPANEL_DEPLOY_URL }}
+        run: |
+          if [ -z "$EASYPANEL_DEPLOY_URL" ]; then
+            echo "::error::Secret EASYPANEL_DEPLOY_URL não configurado"
+            exit 1
+          fi
+          curl --fail --silent --show-error --retry 3 --retry-delay 5 "$EASYPANEL_DEPLOY_URL" -o /dev/null
+          echo "Deploy disparado no Easypanel."

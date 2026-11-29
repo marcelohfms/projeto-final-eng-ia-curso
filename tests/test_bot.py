@@ -2,15 +2,19 @@ import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.bot import ERROR_FALLBACK, Bot
 from app.config import Settings
-from app.graph import build_graph, trim_history
+from app.graph import build_graph, window_start
+from app.llm import REFUSAL_FALLBACK
 from app.main import create_app
 from app.webhook import IncomingMessage, parse_incoming
 
 TOKEN = "tok-123"
+SYSTEM = "prompt de sistema"
 
 
 def payload(**message_overrides) -> dict:
@@ -29,17 +33,26 @@ def payload(**message_overrides) -> dict:
     return {"EventType": "messages", "owner": "5511999999999", "token": TOKEN, "BaseUrl": "x", "message": message}
 
 
-class FakeLLM:
-    def __init__(self, replies: list[str] | None = None, error: Exception | None = None):
-        self.replies = list(replies or ["Oi! Como posso ajudar?"])
-        self.error = error
-        self.calls: list[list[dict]] = []
+class FakeModel:
+    """Imita um chat model: registra o que recebeu e devolve respostas pré-definidas."""
 
-    async def reply(self, messages):
+    def __init__(self, replies: list | None = None, error: Exception | None = None):
+        self.replies = list(replies if replies is not None else ["Oi! Como posso ajudar?"])
+        self.error = error
+        self.calls: list[list] = []
+
+    async def ainvoke(self, messages, **kwargs):
         self.calls.append(list(messages))
         if self.error:
             raise self.error
-        return self.replies.pop(0)
+        reply = self.replies.pop(0)
+        if isinstance(reply, AIMessage):
+            return reply
+        return AIMessage(content=reply, response_metadata={"stop_reason": "end_turn"})
+
+
+def simplify(messages) -> list[tuple[str, str]]:
+    return [(m.type, m.text) for m in messages]
 
 
 class FakeWhatsApp:
@@ -52,6 +65,17 @@ class FakeWhatsApp:
 
     async def send_presence(self, number, presence="composing", delay_ms=None):
         self.presence.append((number, presence))
+
+
+def graph_for(model, wa, **kwargs):
+    return build_graph(model, wa, system_prompt=SYSTEM, checkpointer=InMemorySaver(), **kwargs)
+
+
+async def run(graph, chat: str, text: str) -> dict:
+    return await graph.ainvoke(
+        {"chat_id": chat, "messages": [HumanMessage(content=text)], "reply": ""},
+        {"configurable": {"thread_id": chat}},
+    )
 
 
 # --- parse_incoming ---------------------------------------------------------
@@ -90,78 +114,180 @@ def test_parse_groups_when_enabled():
 # --- grafo ------------------------------------------------------------------
 
 
-def test_trim_history_starts_with_user():
-    msgs = [{"role": "user", "content": "1"}, {"role": "assistant", "content": "2"}, {"role": "user", "content": "3"}]
-    assert trim_history(msgs, 2) == [{"role": "user", "content": "3"}]
+def test_window_start_begins_on_human():
+    msgs = [HumanMessage("1"), AIMessage("2"), HumanMessage("3")]
+    assert window_start(msgs, 2) == 2
+    assert window_start(msgs, 10) == 0
 
 
 async def test_graph_keeps_history_per_chat():
-    llm, wa = FakeLLM(["r1", "r2", "outra"]), FakeWhatsApp()
-    graph = build_graph(llm, wa, checkpointer=InMemorySaver())
+    model, wa = FakeModel(["r1", "r2", "outra"]), FakeWhatsApp()
+    graph = graph_for(model, wa)
 
-    async def send(chat, text):
-        await graph.ainvoke(
-            {"chat_id": chat, "messages": [{"role": "user", "content": text}], "reply": ""},
-            {"configurable": {"thread_id": chat}},
-        )
+    await run(graph, "a", "oi")
+    await run(graph, "a", "tudo bem?")
+    await run(graph, "b", "olá")
 
-    await send("a", "oi")
-    await send("a", "tudo bem?")
-    await send("b", "olá")
-
-    assert llm.calls[1] == [
-        {"role": "user", "content": "oi"},
-        {"role": "assistant", "content": "r1"},
-        {"role": "user", "content": "tudo bem?"},
+    assert simplify(model.calls[1]) == [
+        ("system", SYSTEM),
+        ("human", "oi"),
+        ("ai", "r1"),
+        ("human", "tudo bem?"),
     ]
-    assert llm.calls[2] == [{"role": "user", "content": "olá"}]
+    assert simplify(model.calls[2]) == [("system", SYSTEM), ("human", "olá")]
     assert wa.sent == [("a", "r1"), ("a", "r2"), ("b", "outra")]
+
+
+async def test_graph_prunes_checkpoint_to_history_limit():
+    model, wa = FakeModel(["r1", "r2", "r3"]), FakeWhatsApp()
+    graph = graph_for(model, wa, history_limit=3)
+    for text in ["m1", "m2", "m3"]:
+        await run(graph, "a", text)
+
+    state = await graph.aget_state({"configurable": {"thread_id": "a"}})
+    assert simplify(state.values["messages"]) == [("human", "m3"), ("ai", "r3")]
+    # O modelo nunca recebe mais que a janela, e ela sempre começa no usuário.
+    assert simplify(model.calls[2]) == [("system", SYSTEM), ("human", "m2"), ("ai", "r2"), ("human", "m3")]
+
+
+async def test_graph_stores_only_text_without_thinking():
+    response = AIMessage(
+        content=[{"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "text", "text": " resposta "}],
+        response_metadata={"stop_reason": "end_turn"},
+    )
+    model, wa = FakeModel([response]), FakeWhatsApp()
+    graph = graph_for(model, wa)
+    await run(graph, "a", "oi")
+
+    state = await graph.aget_state({"configurable": {"thread_id": "a"}})
+    assert state.values["messages"][-1].content == "resposta"
+    assert wa.sent == [("a", "resposta")]
+
+
+async def test_graph_refusal_sends_fallback():
+    refusal = AIMessage(content="", response_metadata={"stop_reason": "refusal"})
+    wa = FakeWhatsApp()
+    await run(graph_for(FakeModel([refusal]), wa), "a", "oi")
+    assert wa.sent == [("a", REFUSAL_FALLBACK)]
 
 
 async def test_graph_skips_send_on_empty_reply():
     wa = FakeWhatsApp()
-    graph = build_graph(FakeLLM([""]), wa, checkpointer=InMemorySaver())
-    await graph.ainvoke(
-        {"chat_id": "a", "messages": [{"role": "user", "content": "oi"}], "reply": ""},
-        {"configurable": {"thread_id": "a"}},
-    )
+    result = await run(graph_for(FakeModel([""]), wa), "a", "oi")
     assert wa.sent == []
+    assert result["reply"] == ""
+
+
+async def test_graph_with_langchain_chat_model():
+    model = GenericFakeChatModel(messages=iter([AIMessage(content="via LangChain")]))
+    wa = FakeWhatsApp()
+    await run(graph_for(model, wa), "a", "oi")
+    assert wa.sent == [("a", "via LangChain")]
 
 
 # --- Bot --------------------------------------------------------------------
 
 
-async def test_bot_dedup_and_typing():
+def make_bot(model, debounce=0.05):
     wa = FakeWhatsApp()
-    bot = Bot(build_graph(FakeLLM(["r1", "r2"]), wa, checkpointer=InMemorySaver()), wa)
-    msg = parse_incoming(payload())
-    await asyncio.gather(bot.handle(msg), bot.handle(msg))
-    assert wa.sent == [(msg.chat_id, "r1")]
-    assert wa.presence == [(msg.chat_id, "composing")]
+    return Bot(graph_for(model, wa), wa, debounce_seconds=debounce), wa
+
+
+def msg(i: int, text: str, chat: str = "c@s.whatsapp.net") -> IncomingMessage:
+    return IncomingMessage(chat_id=chat, message_id=f"M{i}", text=text, sender_name="")
+
+
+async def test_bot_dedup_and_typing():
+    bot, wa = make_bot(FakeModel(["r1", "r2"]), debounce=0)
+    incoming = parse_incoming(payload())
+    await asyncio.gather(bot.handle(incoming), bot.handle(incoming))
+    assert wa.sent == [(incoming.chat_id, "r1")]
+    assert wa.presence == [(incoming.chat_id, "composing")]
 
 
 async def test_bot_sends_fallback_on_llm_error():
-    wa = FakeWhatsApp()
-    bot = Bot(build_graph(FakeLLM(error=RuntimeError("boom")), wa, checkpointer=InMemorySaver()), wa)
-    msg = parse_incoming(payload())
-    await bot.handle(msg)
-    assert wa.sent == [(msg.chat_id, ERROR_FALLBACK)]
+    bot, wa = make_bot(FakeModel(error=RuntimeError("boom")), debounce=0)
+    await bot.handle(msg(1, "oi"))
+    assert wa.sent == [("c@s.whatsapp.net", ERROR_FALLBACK)]
+
+
+async def test_debounce_groups_burst_into_one_reply():
+    model = FakeModel(["resposta única"])
+    bot, wa = make_bot(model)
+    tasks = []
+    for i, text in enumerate(["oi", "tudo bem?", "qual o preço?"]):
+        tasks.append(asyncio.create_task(bot.handle(msg(i, text))))
+        await asyncio.sleep(0.01)  # bem menor que o debounce
+    await asyncio.gather(*tasks)
+
+    assert len(model.calls) == 1
+    assert simplify(model.calls[0])[-1] == ("human", "oi\ntudo bem?\nqual o preço?")
+    assert wa.sent == [("c@s.whatsapp.net", "resposta única")]
+    assert wa.presence == [("c@s.whatsapp.net", "composing")]
+
+
+async def test_debounce_separate_after_quiet_period():
+    model = FakeModel(["r1", "r2"])
+    bot, wa = make_bot(model)
+    await bot.handle(msg(1, "primeira"))
+    await bot.handle(msg(2, "segunda"))
+    assert [c[-1].text for c in model.calls] == ["primeira", "segunda"]
+    assert [t for _, t in wa.sent] == ["r1", "r2"]
+
+
+async def test_debounce_is_per_chat():
+    bot, wa = make_bot(FakeModel(["ra", "rb"]))
+    await asyncio.gather(bot.handle(msg(1, "a", chat="a@s")), bot.handle(msg(2, "b", chat="b@s")))
+    assert sorted(n for n, _ in wa.sent) == ["a@s", "b@s"]
+
+
+async def test_message_during_generation_goes_to_next_cycle():
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class SlowModel(FakeModel):
+        async def ainvoke(self, messages, **kwargs):
+            self.calls.append(list(messages))
+            if len(self.calls) == 1:
+                started.set()
+                await release.wait()
+            return AIMessage(content=f"r{len(self.calls)}", response_metadata={"stop_reason": "end_turn"})
+
+    model = SlowModel()
+    bot, wa = make_bot(model)
+    first = asyncio.create_task(bot.handle(msg(1, "pergunta")))
+    await started.wait()  # Claude está respondendo a primeira
+    second = asyncio.create_task(bot.handle(msg(2, "complemento 1")))
+    third = asyncio.create_task(bot.handle(msg(3, "complemento 2")))
+    await asyncio.sleep(0.1)  # debounce dos complementos termina enquanto a 1ª ainda gera
+    release.set()
+    await asyncio.gather(first, second, third)
+
+    assert model.calls[0][-1].text == "pergunta"
+    assert model.calls[1][-1].text == "complemento 1\ncomplemento 2"
+    assert [t for _, t in wa.sent] == ["r1", "r2"]
+
+
+async def test_empty_reply_clears_typing():
+    bot, wa = make_bot(FakeModel([""]))
+    await bot.handle(msg(1, "oi"))
+    assert wa.sent == []
+    assert wa.presence == [("c@s.whatsapp.net", "composing"), ("c@s.whatsapp.net", "paused")]
 
 
 # --- endpoint ---------------------------------------------------------------
 
 
 def make_client() -> tuple[TestClient, FakeWhatsApp]:
-    wa = FakeWhatsApp()
-    bot = Bot(build_graph(FakeLLM(["resposta"]), wa, checkpointer=InMemorySaver()), wa)
+    bot, wa = make_bot(FakeModel(["resposta"]), debounce=0)
     settings = Settings(
         uazapi_base_url="http://x",
         uazapi_token=TOKEN,
         anthropic_model="claude-haiku-5-5",
         anthropic_effort="low",
-        system_prompt="s",
+        system_prompt=SYSTEM,
         history_limit=20,
         reply_to_groups=False,
+        debounce_seconds=0,
     )
     return TestClient(create_app(settings=settings, bot=bot)), wa
 
