@@ -7,7 +7,8 @@
 
 O nó `load_context` roda uma vez por turno, antes do `agent`: registra o contato e carrega os
 primeiros nomes dos pacientes que esse número já trouxe. Assim o prompt do sistema fica idêntico
-em todas as chamadas do modelo dentro do turno (loop de tools), o que o thinking exige.
+em todas as chamadas do modelo dentro do turno (loop de tools), o que o thinking exige. Ele também
+descarta o que sobrou de um turno anterior que morreu no meio do loop de tools.
 
 O prompt (modelo, effort e mensagens iniciais) vem de um arquivo .prompt no formato Dotprompt,
 renderizado a cada turno com a data de hoje, o nome do contato e se a agenda está disponível.
@@ -25,7 +26,7 @@ from collections.abc import Callable, Sequence
 from typing import Protocol
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -82,6 +83,35 @@ def without_thinking(message: AIMessage) -> AIMessage:
     return message.model_copy(update={"content": content})
 
 
+def repair_previous_turn(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """Atualizações de estado que consertam o turno anterior, se ele morreu no meio do loop de tools.
+
+    Entre a penúltima e a última mensagem do usuário só pode haver o ciclo completo do turno
+    anterior, terminado por uma resposta final do modelo. Se sobrou um pedido de tool (com thinking)
+    sem resposta final, reenviá-lo ao Claude daria 400 em todo turno seguinte: o segmento é removido
+    (as duas mensagens do usuário ficam; o langchain-anthropic as junta). Blocos de thinking que
+    sobrarem em mensagens anteriores ao turno atual também são removidos.
+    """
+    human_indexes = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    if not human_indexes:
+        return []
+    current = human_indexes[-1]
+    updates: list[AnyMessage] = []
+    removed: set[int] = set()
+    if len(human_indexes) > 1:
+        segment = range(human_indexes[-2] + 1, current)
+        used_tools = any(
+            isinstance(messages[i], ToolMessage) or getattr(messages[i], "tool_calls", None) for i in segment
+        )
+        last = messages[segment[-1]] if segment else None
+        finished = isinstance(last, AIMessage) and not last.tool_calls
+        if used_tools and not finished:
+            removed = set(segment)
+            updates = [RemoveMessage(id=messages[i].id) for i in segment]
+    updates += [without_thinking(m) for i, m in enumerate(messages[:current]) if i not in removed and has_thinking(m)]
+    return updates
+
+
 def build_graph(
     model: BaseChatModel,
     sender: MessageSender,
@@ -107,7 +137,10 @@ def build_graph(
             except Exception:
                 logger.exception("Falha ao carregar o contexto do contato %s", state["chat_id"])
                 patients = []
-        return {"known_patients": patients, "contact_name": contact_name}
+        repairs = repair_previous_turn(state["messages"])
+        if any(isinstance(m, RemoveMessage) for m in repairs):
+            logger.warning("Turno anterior incompleto descartado em %s", state["chat_id"])
+        return {"known_patients": patients, "contact_name": contact_name, "messages": repairs}
 
     async def agent(state: ChatState) -> dict:
         use_tools = bool(tools) and available()

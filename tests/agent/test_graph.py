@@ -1,3 +1,4 @@
+import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -246,3 +247,66 @@ async def test_repository_failure_does_not_break_turn():
 
     assert model.calls[0][0].content == SYSTEM
     assert wa.sent == [("a", "ok")]
+
+
+THINKING = {"type": "thinking", "thinking": "", "signature": "sig"}
+
+
+def _dead_tool_call(tool_id: str = "t1") -> AIMessage:
+    return AIMessage(
+        content=[THINKING, {"type": "tool_use", "id": tool_id, "name": "buscar_horarios", "input": {}}],
+        tool_calls=[{"name": "buscar_horarios", "id": tool_id, "args": {}}],
+    )
+
+
+def _block_types(message) -> list[str]:
+    return [] if isinstance(message.content, str) else [b.get("type") for b in message.content]
+
+
+@pytest.mark.parametrize("with_tool_result", [False, True])
+async def test_turn_that_died_in_tool_loop_is_discarded_on_next_turn(with_tool_result, caplog):
+    model, wa = FakeModel(["Oi de novo!"]), FakeWhatsApp()
+    graph = graph_for(model, wa)
+    cfg = {"configurable": {"thread_id": "a"}}
+    dead = [HumanMessage("oi"), _dead_tool_call()]
+    if with_tool_result:
+        dead.append(ToolMessage(content="horários", tool_call_id="t1"))
+    await graph.aupdate_state(cfg, {"chat_id": "a", "messages": dead, "reply": ""})
+
+    with caplog.at_level("WARNING"):
+        await run(graph, "a", "alô?")
+
+    sent = model.calls[0][1:]
+    assert [type(m).__name__ for m in sent] == ["HumanMessage", "HumanMessage"]
+    assert [m.content for m in sent] == ["oi", "alô?"]
+    assert wa.sent == [("a", "Oi de novo!")]
+    assert "Turno anterior incompleto descartado em a" in caplog.text
+    stored = (await graph.aget_state(cfg)).values["messages"]
+    assert not any(isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) for m in stored)
+
+
+async def test_stray_thinking_in_older_messages_is_stripped_on_next_turn():
+    model = FakeModel(["ok"])
+    graph = graph_for(model, FakeWhatsApp())
+    cfg = {"configurable": {"thread_id": "a"}}
+    old = AIMessage(content=[THINKING, {"type": "text", "text": "resposta"}])
+    await graph.aupdate_state(cfg, {"chat_id": "a", "messages": [HumanMessage("oi"), old], "reply": ""})
+
+    await run(graph, "a", "e aí")
+
+    assert [_block_types(m) for m in model.calls[0][1:] if isinstance(m, AIMessage)] == [["text"]]
+
+
+async def test_completed_history_is_left_untouched(caplog):
+    model, wa = ScriptedModel([_tool_turn_model().responses[0], AIMessage(content="Pronto!"), AIMessage(content="De nada")]), FakeWhatsApp()
+    graph = graph_for(model, wa, tools=list(tools_for(FakeCalendar()).values()))
+    await run(graph, "a", "oi")
+    cfg = {"configurable": {"thread_id": "a"}}
+    before = (await graph.aget_state(cfg)).values["messages"]
+
+    with caplog.at_level("WARNING"):
+        await run(graph, "a", "obrigado")
+
+    sent = model.calls[-1][1:]
+    assert [m.id for m in sent[: len(before)]] == [m.id for m in before]
+    assert "incompleto" not in caplog.text
