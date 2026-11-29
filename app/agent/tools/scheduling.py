@@ -65,12 +65,12 @@ def build_scheduling_tools(
     # Serializa marcações e remarcações: evita dois contatos pegarem o mesmo horário ao mesmo tempo.
     booking_lock = asyncio.Lock()
 
-    async def _record(action: str, call: Awaitable, **context) -> None:
+    async def _record(action: str, call: Awaitable, *, evento_id: str, chat_id: str) -> None:
         """Grava no banco depois da agenda; uma falha é só logada e nunca muda o que a tool devolve."""
         try:
             await call
         except Exception:
-            logger.exception("Falha ao gravar %s no banco", action, extra=context)
+            logger.exception("Falha ao gravar %s no banco (evento_id=%s chat_id=%s)", action, evento_id, chat_id)
 
     async def _busy_for(day: date, *, ignore_event_id: str | None = None) -> list[tuple[datetime, datetime]]:
         start = datetime.combine(day, time(0), tzinfo=TZ)
@@ -207,6 +207,7 @@ def build_scheduling_tools(
                     )
                 ),
                 evento_id=event["id"],
+                chat_id=chat_id,
             )
 
         invite = " Convite enviado por e-mail." if email else ""
@@ -262,6 +263,7 @@ def build_scheduling_tools(
                 "remarcação",
                 clinic.record_reschedule(evento_id, slot, slot + SLOT_DURATION),
                 evento_id=evento_id,
+                chat_id=chat_id,
             )
         return f"Consulta remarcada para {describe_slot(slot)}."
 
@@ -277,7 +279,7 @@ def build_scheduling_tools(
             return "Consulta não encontrada para este contato. Use consultar_agendamentos."
         await calendar.delete_event(evento_id, send_updates="all")
         if clinic:
-            await _record("cancelamento", clinic.record_cancellation(evento_id), evento_id=evento_id)
+            await _record("cancelamento", clinic.record_cancellation(evento_id), evento_id=evento_id, chat_id=chat_id)
         when = describe_slot(datetime.fromisoformat(event["start"]["dateTime"]))
         return f"Consulta de {when} cancelada."
 

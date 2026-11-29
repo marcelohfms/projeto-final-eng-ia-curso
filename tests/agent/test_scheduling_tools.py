@@ -172,6 +172,23 @@ async def test_db_failure_does_not_change_tool_results():
     assert [name for name, _ in failing.calls] == ["record_booking", "record_reschedule", "record_cancellation"]
 
 
+async def test_db_failure_log_has_event_and_chat_ids(caplog):
+    failing = FakeClinicRepository(error=RuntimeError("db fora"))
+    calendar = FakeCalendar([event("mine", at(date(2026, 12, 2), 9), chat_id="c1")])
+    tools = tools_for(calendar, clinic=failing)
+    with caplog.at_level("ERROR"):
+        await tools["agendar_consulta"].ainvoke(AGENDAR_ARGS)
+        await tools["reagendar_consulta"].ainvoke(
+            {"evento_id": "mine", "novo_inicio": "2026-12-03T15:00", "chat_id": "c1"}
+        )
+        await tools["cancelar_consulta"].ainvoke({"evento_id": "mine", "chat_id": "c1"})
+    messages = [r.getMessage() for r in caplog.records if "Falha ao gravar" in r.getMessage()]
+    assert len(messages) == 3
+    assert all("chat_id=c1" in m for m in messages)
+    assert "evento_id=ev1" in messages[0]
+    assert all("evento_id=mine" in m for m in messages[1:])
+
+
 async def test_reschedule_and_cancel_record_in_clinic():
     clinic = FakeClinicRepository()
     calendar = FakeCalendar([event("mine", at(date(2026, 12, 2), 9), chat_id="c1")])
